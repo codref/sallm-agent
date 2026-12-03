@@ -9,6 +9,7 @@ from litellm import completion
 from .attachments import messages_have_images
 from .messages import DEFAULT_API_BASE, DEFAULT_MODEL
 from .models import coerce_think, think_on
+from .tools.native import RUN_TOOL, fold_run_calls
 
 logger = logging.getLogger(__name__)
 
@@ -170,11 +171,15 @@ def complete(model=None, messages=None, api_base=None, **kwargs):
     # Other providers already accept OpenAI image_url parts unchanged.
     if messages_have_images(messages) or "think" in kwargs:
         model = _ollama_chat_model(model)
+    # Native run function (ModelProfile.native_run_tool): offered unless the caller sent its own tools.
+    run_tool = bool(kwargs.pop("run_tool", False)) and not kwargs.get("tools")
     think_intent = kwargs.get("think")
     kwargs = prepare_completion_kwargs(model, kwargs)
     think_intent = kwargs.pop("_think_intent", think_intent)
     # Strip internal keys before they reach LiteLLM.
     call_kwargs = {k: v for k, v in kwargs.items() if not k.startswith("_")}
+    if run_tool:
+        call_kwargs["tools"] = [RUN_TOOL]
     request_reasoning = (call_kwargs.get("extra_body") or {}).get("reasoning")
     request_effort = (
         request_reasoning.get("effort")
@@ -199,6 +204,8 @@ def complete(model=None, messages=None, api_base=None, **kwargs):
 
     choice = response.choices[0].message
     content = choice.content or ""
+    if run_tool:
+        content = fold_run_calls(content, getattr(choice, "tool_calls", None))
     reasoning = _reasoning_text(choice)
     finish_reason = getattr(response.choices[0], "finish_reason", None)
 

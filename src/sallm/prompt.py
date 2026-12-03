@@ -168,6 +168,10 @@ class CompiledProfile:
                 updates[key] = text or None
             elif key == "temperature":
                 updates[key] = float(value)
+            elif key == "native_run_tool":
+                if not isinstance(value, bool):
+                    raise ValueError("budgets.native_run_tool must be true or false")
+                updates[key] = value
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 updates[key] = int(value)
             else:

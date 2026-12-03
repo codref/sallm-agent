@@ -8,6 +8,7 @@ from sallm import metrics as metrics_mod
 from sallm.control import ControlDecision
 from sallm.llm import complete
 from sallm.messages import assistant, user
+from sallm.models import react_kwargs
 from sallm.receipt import compile_prompt_messages
 from sallm.tools import (
     ToolResult,
@@ -46,7 +47,7 @@ class TurnRunner:
             if max_tokens is not None
             else self.agent.profile.max_output_tokens
         )
-        kwargs = self.agent.profile.complete_kwargs(max_tokens=cap)
+        kwargs = react_kwargs(self.agent.profile, max_tokens=cap)
         self.agent.last_prompt = list(messages)
         result = complete(
             model=self.agent.model,

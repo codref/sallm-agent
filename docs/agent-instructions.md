@@ -279,6 +279,13 @@ Token budgets live on `ModelProfile` (Gemma defaults) and are overlaid from comp
 | `recent_history_tokens` | 1800 | Verbatim recent transcript |
 | `retrieval_tokens` | 800 | Cap for injected vector hits |
 
+The same `budgets` object can set `native_run_tool: true` for models trained on native function calling
+(e.g. gpt-6-luna behind a LiteLLM proxy). Given tools only as ```run text, such models often reply with
+empty content: they try to call a function that was never offered and the provider drops the call. With
+the flag on, ReAct calls also offer one native `run` function, and its calls are folded back into a
+```run block in the reply (`sallm.tools.native`), so the runner and transcript are unchanged. Control and
+extraction (JSON) calls never get it.
+
 **Important:** A huge single user turn (briefing/transcript) is stored and indexed, but may **drop out of the recent-history window**. Later answers depend on retrieval under the 800-token cap. Do not assume “it was said once → it stays in the prompt forever.” Prefer short durable facts, or raise budgets / `top_k` deliberately and measure via `receipt`.
 
 ---

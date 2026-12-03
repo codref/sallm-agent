@@ -79,6 +79,10 @@ class ModelProfile:
     think_hint: str | None = None
     # Sampling; omit (None) so the provider default is used.
     temperature: float | None = None
+    # Models trained on native function calling (they reply empty when tools are only described as
+    # text): ReAct calls also offer one native ``run`` function, whose calls come back as a ```run
+    # block in the reply (see sallm.tools.native). JSON calls (control, extraction) never get it.
+    native_run_tool: bool = False
     version: str = "gemma4-e4b-v1"
 
     def complete_kwargs(self, *, max_tokens: int, json_mode: bool = False) -> dict:
@@ -95,6 +99,17 @@ class ModelProfile:
         if self.extra_headers:
             kw["extra_headers"] = dict(self.extra_headers)
         return kw
+
+
+
+def react_kwargs(profile: ModelProfile, *, max_tokens: int) -> dict:
+    """``complete_kwargs`` for a ReAct step (the model may run tools), plus the native run function
+    when the profile asks for it. Kept outside ``complete_kwargs`` so subclasses overriding that
+    method with its original signature keep working."""
+    kw = profile.complete_kwargs(max_tokens=max_tokens)
+    if getattr(profile, "native_run_tool", False):
+        kw["run_tool"] = True
+    return kw
 
 
 # Built-in profiles keyed by LiteLLM model id (and short aliases).

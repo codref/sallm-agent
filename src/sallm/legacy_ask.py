@@ -7,6 +7,7 @@ import time
 from sallm import metrics as metrics_mod
 from sallm.llm import complete
 from sallm.messages import assistant, user
+from sallm.models import react_kwargs
 from sallm.receipt import hydrate_llm_messages
 from sallm.tools import ToolResult, format_observations, prepare_commands, run_many
 
@@ -82,9 +83,7 @@ def ask_legacy(agent, user_text: str, images=None):
         return out
 
     def _react_kwargs():
-        return agent.profile.complete_kwargs(
-            max_tokens=agent.profile.max_output_tokens
-        )
+        return react_kwargs(agent.profile, max_tokens=agent.profile.max_output_tokens)
 
     for _ in range(agent.max_steps):
         prompt = hydrate_llm_messages(

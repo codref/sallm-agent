@@ -1,6 +1,6 @@
 [project]
 name = "sallm-agent"
-version = "0.2.1"
+version = "0.2.2"
 description = "Minimal tool-calling agent over LiteLLM, tuned for local Ollama models"
 readme = "README.md"
 license = "MIT"
