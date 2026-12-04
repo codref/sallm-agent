@@ -206,3 +206,40 @@ def test_builtin_tools_none_and_unknown():
         assert False, "expected ValueError"
     except ValueError as exc:
         assert "unknown" in str(exc).lower()
+
+
+def test_prepare_commands_rejects_same_name_with_different_bodies():
+    text = """```run
+echo --text @note
+echo --text @note
+```
+```file note
+first
+```
+```file note
+second
+```"""
+    prepared = prepare_commands(text)
+    try:
+        assert prepared.error is not None
+        assert "```file note" in prepared.error
+        assert prepared._temps == []
+    finally:
+        prepared.cleanup()
+
+
+def test_prepare_commands_allows_identical_repeated_block():
+    text = """```run
+echo --text @note
+```
+```file note
+same
+```
+```file note
+same
+```"""
+    prepared = prepare_commands(text)
+    try:
+        assert prepared.error is None
+    finally:
+        prepared.cleanup()

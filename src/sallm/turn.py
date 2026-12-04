@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 from sallm import metrics as metrics_mod
@@ -16,6 +17,14 @@ from sallm.tools import (
     prepare_commands,
     run_many,
 )
+
+
+_TOOL_FENCE_RE = re.compile(r"```(?:run|file)\b.*?(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+
+
+def strip_tool_fences(text: str) -> str:
+    """Drop ```run / ```file blocks (closed or cut off) from a final answer."""
+    return _TOOL_FENCE_RE.sub("", text or "").strip()
 
 
 def apply_stack_decision(repo, session_id: str, decision: ControlDecision, registry):
@@ -150,20 +159,48 @@ class TurnRunner:
             "metrics": step_metrics,
         }
 
+    def _soft_limit(self):
+        soft = self.agent.soft_max_steps
+        try:
+            soft = int(soft or 0)
+        except (TypeError, ValueError):
+            soft = 0
+        if soft <= 0 or soft >= int(self.agent.max_steps):
+            return 0
+        return soft
+
+    def _view(self):
+        return compile_prompt_messages(
+            profile=self.agent.profile,
+            prompt=self.agent.prompt,
+            recent_messages=self.agent.messages,
+            hits=self.agent._last_hits,
+        )
+
+    def _nudge(self, text, steps):
+        self.agent.messages.append(user(text))
+        steps.append({"kind": "nudge", "raw": text})
+        tr = self.agent.trace
+        if tr is not None:
+            tr.nudge(text)
+
     def run_react(self, prompt_messages, tools, turn_metrics):
-        """Existing ReAct loop over an already-compiled prompt view."""
+        """Existing ReAct loop over an already-compiled prompt view.
+
+        ``max_steps`` is the hard stop: after it no tool runs and the model
+        must reply in plain text. ``soft_max_steps`` (optional) nudges the
+        model to wrap up and emits a ``step_limit`` trace event, then the
+        loop continues.
+        """
         steps = []
         acted = False
         awaiting_continue = False
-        # Seed agent.messages system from prompt if empty aside from system.
+        soft = self._soft_limit()
+        soft_fired = False
+        tool_steps = 0
         for _ in range(self.agent.max_steps):
             # Rebuild view each iteration from full transcript + last receipt memory.
-            view, receipt = compile_prompt_messages(
-                profile=self.agent.profile,
-                prompt=self.agent.prompt,
-                recent_messages=self.agent.messages,
-                hits=self.agent._last_hits,
-            )
+            view, receipt = self._view()
             self.agent.last_receipt = receipt
             result, step_metrics, turn_metrics = self._complete(view, turn_metrics)
             content = result.get("content") or ""
@@ -175,16 +212,23 @@ class TurnRunner:
                 step = self._record_action(content, result, step_metrics, results)
                 steps.append(step)
                 acted = True
+                tool_steps += 1
                 if step["intermediate"]:
-                    nudge = self.agent.prompt.CONTINUE_NUDGE
-                    self.agent.messages.append(user(nudge))
-                    steps.append({"kind": "nudge", "raw": nudge})
-                    tr = self.agent.trace
-                    if tr is not None:
-                        tr.nudge(nudge)
+                    self._nudge(self.agent.prompt.CONTINUE_NUDGE, steps)
                     awaiting_continue = True
                     continue
                 awaiting_continue = False
+                if soft and not soft_fired and tool_steps >= soft:
+                    soft_fired = True
+                    tr = self.agent.trace
+                    if tr is not None:
+                        tr.step_limit("soft", tool_steps, self.agent.max_steps)
+                    self._nudge(
+                        self.agent.prompt.SOFT_LIMIT_NUDGE.format(
+                            steps=tool_steps, limit=self.agent.max_steps
+                        ),
+                        steps,
+                    )
                 if self.agent.multi_step:
                     continue
                 break
@@ -217,36 +261,29 @@ class TurnRunner:
             return content, steps, turn_metrics, None
 
         if acted:
-            result, step_metrics, turn_metrics = self._complete(
-                compile_prompt_messages(
-                    profile=self.agent.profile,
-                    prompt=self.agent.prompt,
-                    recent_messages=self.agent.messages,
-                    hits=self.agent._last_hits,
-                )[0],
-                turn_metrics,
+            # Hard stop: no more tools. One plain-text wrap-up; any tool
+            # fences it still emits are dropped so the user never gets a
+            # ```run block as the answer.
+            tr = self.agent.trace
+            if tr is not None:
+                tr.step_limit("hard", tool_steps, self.agent.max_steps)
+            self._nudge(
+                self.agent.prompt.HARD_LIMIT_NUDGE.format(steps=tool_steps),
+                steps,
             )
-            answer = result.get("content") or ""
-            if tools:
-                results = self._prepare_and_run_tools(answer, tools)
-                if results:
-                    steps.append(
-                        self._record_action(answer, result, step_metrics, results)
-                    )
-                    result, step_metrics, turn_metrics = self._complete(
-                        compile_prompt_messages(
-                            profile=self.agent.profile,
-                            prompt=self.agent.prompt,
-                            recent_messages=self.agent.messages,
-                            hits=self.agent._last_hits,
-                        )[0],
-                        turn_metrics,
-                    )
-                    answer = result.get("content") or ""
+            result, step_metrics, turn_metrics = self._complete(
+                self._view()[0], turn_metrics
+            )
+            answer = strip_tool_fences(result.get("content") or "")
+            if not answer:
+                answer = (
+                    f"I stopped after {tool_steps} tool steps (the step limit) "
+                    "before finishing. Tell me how to continue."
+                )
             steps.append(
                 {
                     "kind": "final",
-                    "raw": answer,
+                    "raw": result.get("content") or "",
                     "answer": answer,
                     "reasoning": result.get("reasoning"),
                     "metrics": step_metrics,

@@ -85,6 +85,7 @@ class Agent:
         system=None,
         max_steps=5,
         multi_step=True,
+        soft_max_steps=None,
         trace=None,
         context=None,
         *,
@@ -110,6 +111,10 @@ class Agent:
         self.extra_headers = _header_map(extra_headers)
         self.tools = normalize_registry(tools)
         self.max_steps = max_steps
+        # Soft limit: once this many tool steps ran, tell the model to wrap up
+        # and emit a ``step_limit`` trace event; the turn keeps going until
+        # ``max_steps`` (the hard stop). None/0 or >= max_steps disables it.
+        self.soft_max_steps = soft_max_steps
         self.multi_step = multi_step
         self.system = system
         self.trace = trace

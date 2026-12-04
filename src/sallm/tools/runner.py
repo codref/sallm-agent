@@ -157,6 +157,18 @@ def parse_file_blocks(text) -> dict[str, str]:
     return out
 
 
+def duplicate_file_blocks(text) -> list[str]:
+    """Names declared by two or more ```file blocks with different bodies."""
+    seen: dict[str, str] = {}
+    dupes: list[str] = []
+    for match in _FILE_BLOCK_RE.finditer(text or ""):
+        name, body = match.group(1), match.group(2)
+        if name in seen and seen[name] != body and name not in dupes:
+            dupes.append(name)
+        seen.setdefault(name, body)
+    return dupes
+
+
 @dataclass
 class PreparedRun:
     """Parsed ```run commands with ```file payloads materialized to temp paths."""
@@ -209,6 +221,19 @@ def prepare_commands(text) -> PreparedRun:
     commands = parse_run_blocks(text)
     if not commands and not files:
         return PreparedRun()
+
+    dupes = duplicate_file_blocks(text)
+    if dupes:
+        names = ", ".join(f"```file {n}" for n in dupes)
+        return PreparedRun(
+            commands=commands,
+            error=(
+                f"Error: nothing ran: {names} appears more than once with "
+                "different content, so every @ref would get only the last one. "
+                "Give each payload its own name (```file a / ```file b) and "
+                "reference @a / @b, then run the commands again."
+            ),
+        )
 
     temps: list[str] = []
     paths: dict[str, str] = {}

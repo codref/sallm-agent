@@ -25,6 +25,8 @@ another --flag value
 For large or multiline payloads, put the body in a ```file name block and pass
 @name as a flag value (for example --content-file @note). Do not paste long
 text into a ```run line.
+Each payload needs its own name: two ```file blocks with the same name in one
+reply are refused (use ```file a and ```file b, then @a and @b).
 
 Multiple lines run as concurrent processes in one step.
 If you are unsure of a tool's flags, run `toolname --help` inside a ```run block first.
@@ -87,6 +89,19 @@ VISION_CONTROL_NOTE = """retrieval_query: a short phrase from the caption when t
 earlier diagram, "the figure", "like this", or "the one from before".
 Use "" when they are only asking about the image on this turn and nothing
 earlier is needed. Do not put file paths or @ tokens in retrieval_query."""
+
+SOFT_LIMIT_NUDGE = (
+    "You have used {steps} tool steps; the hard stop is at {limit}. "
+    "If you can answer the user now, do it. If the work really is not done, "
+    "continue, but do not repeat calls that already worked or failed the "
+    "same way."
+)
+
+HARD_LIMIT_NUDGE = (
+    "Step limit reached ({steps} tool steps). No more tools will run. "
+    "Reply to the user in short plain text: what you did, what is still "
+    "left, and what you need from them. Do not emit ```run or ```file blocks."
+)
 
 REMAINING_NUDGE = (
     "If the user's last request has anything left besides this tool "
@@ -191,6 +206,8 @@ class Prompt:
     EARLY_ANSWER_NUDGE = EARLY_ANSWER_NUDGE
     RESULTS_PREFIX = RESULTS_PREFIX
     REMAINING_NUDGE = REMAINING_NUDGE
+    SOFT_LIMIT_NUDGE = SOFT_LIMIT_NUDGE
+    HARD_LIMIT_NUDGE = HARD_LIMIT_NUDGE
 
     def __init__(
         self,

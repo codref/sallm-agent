@@ -477,6 +477,19 @@ class Tracer:
             name="nudge",
         )
 
+    def step_limit(self, which, steps, limit):
+        """Soft limit reached (turn continues) or hard limit (tools stop)."""
+        self._event(
+            "step_limit",
+            {
+                "sallm.step_limit.kind": which,
+                "sallm.step_limit.steps": int(steps),
+                "sallm.step_limit.limit": int(limit),
+            },
+            parent_id=self.turn_span_id,
+            name="step_limit",
+        )
+
     def rejected(self, raw, nudge=None):
         attrs = {"rejected.raw.chars": len(raw or "")}
         if self.debug:
