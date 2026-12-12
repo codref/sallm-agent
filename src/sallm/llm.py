@@ -38,7 +38,52 @@ _EFFORT_SHARE = {
 
 
 class ThinkingTruncated(Exception):
-    """Thinking used the output budget and left no user-visible reply."""
+    """Thinking left no user-visible reply.
+
+    Either the trace used the whole output budget (``finish_reason`` is a
+    length stop) or the model stopped after reasoning without writing a reply.
+    :func:`complete` retries once before raising (see :func:`_retry_kwargs`).
+    """
+
+    def __init__(self, message: str, *, finish_reason=None, max_tokens=None, retried=False):
+        super().__init__(message)
+        self.finish_reason = finish_reason
+        self.max_tokens = max_tokens
+        self.retried = retried
+
+
+def _truncation_message(cap, finish_reason, retried: bool) -> str:
+    if finish_reason in _LENGTH_STOPS:
+        text = (
+            f"thinking used the output budget (max_tokens={cap}) and left no reply; "
+            "raise max_output_tokens or lower reasoning effort"
+        )
+    else:
+        text = (
+            f"the model stopped (finish={finish_reason or 'unknown'}, max_tokens={cap}) "
+            "after reasoning without writing a reply"
+        )
+    if retried:
+        text += " (retried once with less reasoning: still no reply)"
+    return text
+
+
+def _retry_kwargs(kwargs: dict, exc: "ThinkingTruncated") -> dict | None:
+    """Kwargs for one more try after an empty reply, or None.
+
+    Reasoning is turned off (models that require it clamp to ``low`` in
+    :func:`prepare_completion_kwargs`), and a length stop also doubles the
+    reply budget, since a mandatory trace may need the room.
+    """
+    retry = dict(kwargs)
+    changed = False
+    if think_on(retry.get("think")):
+        retry["think"] = False
+        changed = True
+    if exc.finish_reason in _LENGTH_STOPS and retry.get("max_tokens"):
+        retry["max_tokens"] = int(retry["max_tokens"]) * 2
+        changed = True
+    return retry if changed else None
 
 
 def _ollama_chat_model(model: str) -> str:
@@ -162,7 +207,34 @@ def _reasoning_token_count(usage_obj, reasoning: str) -> int:
 
 
 def complete(model=None, messages=None, api_base=None, **kwargs):
-    """Call litellm and return a plain dict with content, usage, timing."""
+    """Call litellm and return a plain dict with content, usage, timing.
+
+    When reasoning leaves no visible reply, retries once with reasoning off
+    (and a bigger budget after a length stop); raises :class:`ThinkingTruncated`
+    when that try has no reply either.
+    """
+    try:
+        return _complete_once(model, messages, api_base, **kwargs)
+    except ThinkingTruncated as exc:
+        retry = _retry_kwargs(kwargs, exc)
+        if retry is None:
+            raise
+        logger.warning("llm empty reply after reasoning (%s); retrying once", exc)
+        try:
+            out = _complete_once(model, messages, api_base, **retry)
+        except ThinkingTruncated:
+            out = None
+        if out is None or not str(out.get("content") or "").strip():
+            raise ThinkingTruncated(
+                _truncation_message(exc.max_tokens, exc.finish_reason, True),
+                finish_reason=exc.finish_reason,
+                max_tokens=exc.max_tokens,
+                retried=True,
+            ) from exc
+        return out
+
+
+def _complete_once(model=None, messages=None, api_base=None, **kwargs):
     model = model or DEFAULT_MODEL
     api_base = api_base or DEFAULT_API_BASE
     messages = messages or []
@@ -232,8 +304,9 @@ def complete(model=None, messages=None, api_base=None, **kwargs):
     if thinking and empty and cut:
         cap = call_kwargs.get("max_tokens")
         raise ThinkingTruncated(
-            f"thinking used the output budget (max_tokens={cap}) and left "
-            "no reply; raise max_output_tokens or lower reasoning effort"
+            _truncation_message(cap, finish_reason, False),
+            finish_reason=finish_reason,
+            max_tokens=cap,
         )
 
     logger.info(

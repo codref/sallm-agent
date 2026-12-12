@@ -63,6 +63,12 @@ EARLY_ANSWER_NUDGE = (
     "Emit a ```run block now. Do not answer the user yet."
 )
 
+MALFORMED_TOOL_NUDGE = (
+    "Your reply contained a <tool_call> that could not be run: tools are only called with a "
+    "```run block, one command per line, e.g.\n```run\ntoolname --flag \"value\"\n```\n"
+    "Emit the ```run block now, or answer the user in plain text."
+)
+
 RESULTS_PREFIX = "Tool results:\n"
 TURN_NOTES_PREFIX = "[Turn notes]\n"
 VISION_INSTRUCTION = """Images may appear in two places. Treat them differently.
@@ -205,6 +211,7 @@ class Prompt:
     MULTI_STEP_OFF = MULTI_STEP_OFF
     CONTINUE_NUDGE = CONTINUE_NUDGE
     EARLY_ANSWER_NUDGE = EARLY_ANSWER_NUDGE
+    MALFORMED_TOOL_NUDGE = MALFORMED_TOOL_NUDGE
     RESULTS_PREFIX = RESULTS_PREFIX
     REMAINING_NUDGE = REMAINING_NUDGE
     SOFT_LIMIT_NUDGE = SOFT_LIMIT_NUDGE

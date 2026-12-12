@@ -194,3 +194,67 @@ def test_prepare_completion_kwargs_clamps_glm_disable_to_low():
     # Mandatory reasoning keeps a minimum effort and reserves reply budget.
     assert kwargs["extra_body"]["reasoning"] == {"effort": "low"}
     assert kwargs["max_tokens"] == 320
+
+
+def test_complete_retries_without_reasoning_after_empty_reply():
+    from sallm.llm import complete
+
+    empty = _fake_litellm_response(content="", reasoning="hmm", finish_reason="stop")
+    good = _fake_litellm_response(content="ORANGE-19", finish_reason="stop")
+    with patch("sallm.llm.completion", side_effect=[empty, good]) as call:
+        out = complete(
+            model="openai/deepseek/deepseek-v4.1-flash",
+            api_base="https://openrouter.ai/api/v1",
+            messages=[{"role": "user", "content": "hi"}],
+            think="low",
+            max_tokens=8192,
+        )
+    assert out["content"] == "ORANGE-19"
+    first, second = call.call_args_list
+    assert first.kwargs["extra_body"]["reasoning"]["effort"] == "low"
+    assert first.kwargs["max_tokens"] == 10240
+    # The retry turns reasoning off and keeps the budget (it was not a length stop).
+    assert second.kwargs["extra_body"]["reasoning"]["effort"] == "none"
+    assert second.kwargs["max_tokens"] == 8192
+
+
+def test_complete_retry_doubles_budget_for_mandatory_reasoning_length_stop():
+    from sallm.llm import complete
+
+    cut = _fake_litellm_response(content="", reasoning="long", finish_reason="length")
+    good = _fake_litellm_response(content="done", finish_reason="stop")
+    with patch("sallm.llm.completion", side_effect=[cut, good]) as call:
+        out = complete(
+            model="openai/z-ai/glm-5.3-flash",
+            api_base="https://openrouter.ai/api/v1",
+            messages=[{"role": "user", "content": "hi"}],
+            think="low",
+            max_tokens=8192,
+        )
+    assert out["content"] == "done"
+    second = call.call_args_list[1].kwargs
+    # GLM cannot turn reasoning off: low again, with twice the reply budget.
+    assert second["extra_body"]["reasoning"]["effort"] == "low"
+    assert second["max_tokens"] == 20480
+
+
+def test_complete_says_when_the_model_stopped_without_a_reply():
+    from sallm.llm import ThinkingTruncated, complete
+
+    empty = _fake_litellm_response(content="", reasoning="hmm", finish_reason="stop")
+    with patch("sallm.llm.completion", return_value=empty) as call:
+        try:
+            complete(
+                model="openai/deepseek/deepseek-v4.1-flash",
+                api_base="https://openrouter.ai/api/v1",
+                messages=[{"role": "user", "content": "hi"}],
+                think="low",
+                max_tokens=8192,
+            )
+        except ThinkingTruncated as exc:
+            assert exc.retried and exc.finish_reason == "stop"
+            assert "stopped (finish=stop" in str(exc) and "retried once" in str(exc)
+            assert "output budget" not in str(exc)
+        else:
+            raise AssertionError("expected ThinkingTruncated")
+    assert call.call_count == 2

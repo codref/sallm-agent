@@ -9,7 +9,15 @@ from sallm.llm import complete
 from sallm.messages import assistant, user
 from sallm.models import react_kwargs
 from sallm.receipt import hydrate_llm_messages
-from sallm.tools import ToolResult, format_observations, prepare_commands, run_many
+from sallm.prompt import MALFORMED_TOOL_NUDGE
+from sallm.tools import (
+    ToolResult,
+    format_observations,
+    has_tool_call_markup,
+    normalize_tool_calls,
+    prepare_commands,
+    run_many,
+)
 
 
 def _prepare_and_run(agent, content, tr):
@@ -57,6 +65,7 @@ def ask_legacy(agent, user_text: str, images=None):
     turn_metrics = metrics_mod.empty_usage()
     acted = False
     awaiting_continue = False
+    malformed_nudged = False
     tr = agent.trace
     if tr is not None:
         tr.turn_start(user_text, agent.messages, model=agent.model)
@@ -109,6 +118,8 @@ def ask_legacy(agent, user_text: str, images=None):
                 messages=prompt,
             )
         content = result.get("content") or ""
+        if agent.tools:
+            content = normalize_tool_calls(content)
         results = _prepare_and_run(agent, content, tr) if agent.tools else []
         if results:
             observation = format_observations(results)
@@ -166,6 +177,23 @@ def ask_legacy(agent, user_text: str, images=None):
             if tr is not None:
                 tr.rejected(content, nudge=nudge)
             continue
+        if agent.tools and has_tool_call_markup(content):
+            if not malformed_nudged:
+                malformed_nudged = True
+                nudge = getattr(agent.prompt, "MALFORMED_TOOL_NUDGE", MALFORMED_TOOL_NUDGE)
+                agent.messages.append(assistant(content))
+                agent.messages.append(user(nudge))
+                steps.append(
+                    {"kind": "rejected", "raw": content, "nudge": nudge, "metrics": step_metrics}
+                )
+                if tr is not None:
+                    tr.rejected(content, nudge=nudge)
+                continue
+            from sallm.turn import strip_tool_fences
+
+            content = strip_tool_fences(content) or (
+                "I tried to call a tool but the call was malformed. Ask again and I will retry."
+            )
         steps.append(
             {
                 "kind": "final",

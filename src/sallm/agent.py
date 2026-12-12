@@ -583,12 +583,22 @@ class Agent:
                 )
         return total
 
-    def ask(self, user_text: str, images=None, *, force_caption: bool = False):
+    def ask(
+        self,
+        user_text: str,
+        images=None,
+        *,
+        force_caption: bool = False,
+        pin_skill: str | None = None,
+    ):
         """Run one turn.
 
         ``images`` are ``ImageMention`` values supplied by a host (question or
         context). ``@path`` tokens in ``user_text`` are still parsed for the
         CLI. ``force_caption`` recaptions bytes this session has already seen.
+        ``pin_skill`` forces this turn onto a registered skill (pushed on the
+        stack): the controller still sets the goal and retrieval query, but
+        its skill choice is overridden. Unknown names are ignored.
         """
         text, mentions = parse_image_mentions(user_text)
         if images:
@@ -664,7 +674,9 @@ class Agent:
                 name="control",
                 operation="control",
             )
-        if decision.skill not in set(self.skills.names()):
+        if pin_skill and pin_skill in set(self.skills.names()):
+            decision = replace(decision, skill=pin_skill, action="push")
+        elif decision.skill not in set(self.skills.names()):
             decision = replace(
                 decision,
                 skill=self.repo.active_skill(self.session_id),
