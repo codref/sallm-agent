@@ -45,7 +45,7 @@ from .models import (
     resolve_model_profile,
 )
 from .prompt import CompiledProfile, Prompt, caption_instruction, vision_control_rules
-from .receipt import ContextReceipt
+from .receipt import TURN_QUESTION_KEY, ContextReceipt
 from .skills import SkillRegistry
 from .state import SessionRepository
 from .tools import normalize_registry, tool_descriptions
@@ -189,7 +189,7 @@ class Agent:
                 self.repo, self.vector_store, self.embedder, gate=gate
             )
             self.indexer.flush_unindexed(self.session_id)
-            self.hyde = HyDE(self.profile)
+            self.hyde = HyDE(self.profile.helper())
             self._load_transcript()
 
         ctrl_i = None
@@ -201,7 +201,7 @@ class Agent:
             ingest_i = _nonempty(
                 compiled_profile.instructions.get("ingest")
             ) or _nonempty(compiled_profile.instructions.get("remember"))
-        self.controller = Controller(self.profile, instruction=ctrl_i)
+        self.controller = Controller(self.profile.helper(), instruction=ctrl_i)
         self.extractor = MemoryExtractor(self.profile, instruction=ext_i)
         self.ingest_interpreter = MemoryExtractor(
             self.profile, instruction=ingest_i or INGEST_INSTRUCTION
@@ -583,12 +583,22 @@ class Agent:
                 )
         return total
 
-    def ask(self, user_text: str, images=None, *, force_caption: bool = False):
+    def ask(
+        self,
+        user_text: str,
+        images=None,
+        *,
+        force_caption: bool = False,
+        pin_skill: str | None = None,
+    ):
         """Run one turn.
 
         ``images`` are ``ImageMention`` values supplied by a host (question or
         context). ``@path`` tokens in ``user_text`` are still parsed for the
         CLI. ``force_caption`` recaptions bytes this session has already seen.
+        ``pin_skill`` forces this turn onto a registered skill (pushed on the
+        stack): the controller still sets the goal and retrieval query, but
+        its skill choice is overridden. Unknown names are ignored.
         """
         text, mentions = parse_image_mentions(user_text)
         if images:
@@ -624,6 +634,9 @@ class Agent:
             )
             attachments.append(row.as_dict())
         message = user(text)
+        # Marks where this turn starts: compile_prompt_messages puts the
+        # per-turn context (memory, goal) just before it. Never sent to the LLM.
+        message[TURN_QUESTION_KEY] = True
         if attachments:
             message["attachments"] = attachments
         self.messages.append(message)
@@ -661,7 +674,9 @@ class Agent:
                 name="control",
                 operation="control",
             )
-        if decision.skill not in set(self.skills.names()):
+        if pin_skill and pin_skill in set(self.skills.names()):
+            decision = replace(decision, skill=pin_skill, action="push")
+        elif decision.skill not in set(self.skills.names()):
             decision = replace(
                 decision,
                 skill=self.repo.active_skill(self.session_id),

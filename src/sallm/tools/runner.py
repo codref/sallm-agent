@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -24,6 +25,24 @@ _FILE_BLOCK_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _FILE_REF_RE = re.compile(rf"^@({_FILE_NAME})$")
+
+# Native tool-call markup some models (Qwen, Hermes-style templates) fall back to when the
+# provider was sent no tool schemas, so it stays in the reply text:
+#   <tool_call><function=NAME><parameter=KEY>VALUE</parameter>...</function></tool_call>
+#   <tool_call>{"name": "NAME", "arguments": {...}}</tool_call>
+# A cut-off reply may lack the closing tag.
+_TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|\Z)", re.DOTALL | re.IGNORECASE)
+_XML_FUNCTION_RE = re.compile(
+    r"<function=([^>\s]+)\s*>(.*?)(?:</function>|\Z)", re.DOTALL | re.IGNORECASE
+)
+_XML_PARAM_RE = re.compile(
+    r"<parameter=([^>\s]+)\s*>(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|\Z)",
+    re.DOTALL | re.IGNORECASE,
+)
+# Keys whose value is already command-line text rather than one flag's value.
+_RAW_ARG_KEYS = ("args", "arguments", "argv", "command", "commands", "cmd")
+# The native ``run`` function (sallm.tools.native.RUN_TOOL) carries whole command lines.
+_RUN_FUNCTION = "run"
 
 DEFAULT_TIMEOUT = 60
 
@@ -133,7 +152,10 @@ def split_run_line(line: str) -> list[str]:
 
 
 def parse_run_blocks(text) -> list[list[str]]:
-    """Extract argv lists from ```run fenced blocks (one command per line)."""
+    """Extract argv lists from ```run fenced blocks (one command per line).
+
+    With no ```run block, ``<tool_call>`` markup (see :func:`parse_tool_calls`) is read instead.
+    """
     text = text or ""
     commands: list[list[str]] = []
     for match in _RUN_BLOCK_RE.finditer(text):
@@ -145,7 +167,131 @@ def parse_run_blocks(text) -> list[list[str]]:
             argv = split_run_line(line)
             if argv:
                 commands.append(argv)
+    if not commands:
+        commands = parse_tool_calls(text)
     return commands
+
+
+def has_tool_call_markup(text) -> bool:
+    """True if *text* holds native tool-call markup (``<tool_call>`` / ``<function=``)."""
+    lowered = (text or "").lower()
+    return "<tool_call>" in lowered or "<function=" in lowered
+
+
+def _flag_args(key: str, value) -> list[str]:
+    """One parameter as argv: ``--key value``; true → bare flag; false/None → nothing."""
+    key = str(key).strip()
+    if not key:
+        return []
+    flag = key if key.startswith("-") else f"--{key}"
+    if value is None or value is False:
+        return []
+    if value is True:
+        return [flag]
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for item in value:
+            out.extend(_flag_args(key, item))
+        return out
+    if isinstance(value, dict):
+        return [flag, json.dumps(value, ensure_ascii=False)]
+    return [flag, str(value)]
+
+
+def _call_commands(name: str, params: list[tuple[str, object]]) -> list[list[str]]:
+    """argv lists for one native call: ``name`` + its parameters as flags.
+
+    The ``run`` function and raw-argument keys (``args``, ``command`` …) carry command-line text,
+    which is split like a ```run line instead of becoming a flag.
+    """
+    name = (name or "").strip()
+    if not name:
+        return []
+    raw_lines: list[str] = []
+    flags: list[str] = []
+    for key, value in params:
+        if str(key).strip().lower() in _RAW_ARG_KEYS and isinstance(value, (str, list)):
+            text = "\n".join(map(str, value)) if isinstance(value, list) else value
+            raw_lines.extend(line.strip() for line in text.splitlines() if line.strip())
+        else:
+            flags.extend(_flag_args(key, value))
+    if name == _RUN_FUNCTION:
+        return [argv for argv in (split_run_line(line) for line in raw_lines) if argv]
+    argv = [name]
+    for line in raw_lines:
+        argv.extend(split_run_line(line))
+    return [argv + flags]
+
+
+def _parse_json_call(body: str) -> list[list[str]]:
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return []
+    calls = data if isinstance(data, list) else [data]
+    commands: list[list[str]] = []
+    for call in calls:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        name = fn.get("name") or ""
+        args = fn.get("arguments", fn.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except ValueError:
+                args = {"args": args}
+        params = list(args.items()) if isinstance(args, dict) else []
+        commands.extend(_call_commands(str(name), params))
+    return commands
+
+
+def parse_tool_calls(text) -> list[list[str]]:
+    """argv lists from native ``<tool_call>`` markup left in a reply's text.
+
+    Models trained on native function calling (Qwen's XML form, Hermes' JSON form) sometimes
+    write their call into the content when the request offered no tool schemas. Each call maps
+    to ``name --key value …``; parameter names are used as flags as written.
+    """
+    text = text or ""
+    commands: list[list[str]] = []
+    bodies = [m.group(1) for m in _TOOL_CALL_RE.finditer(text)]
+    if not bodies and "<function=" in text.lower():
+        bodies = [text]  # a bare <function=…> without the <tool_call> wrapper
+    for body in bodies:
+        stripped = body.strip()
+        if stripped.startswith(("{", "[")):
+            commands.extend(_parse_json_call(stripped))
+            continue
+        for fn in _XML_FUNCTION_RE.finditer(body):
+            params = [
+                (m.group(1).strip(), m.group(2).strip("\n"))
+                for m in _XML_PARAM_RE.finditer(fn.group(2))
+            ]
+            commands.extend(_call_commands(fn.group(1), params))
+    return commands
+
+
+def normalize_tool_calls(text) -> str:
+    """Rewrite ``<tool_call>`` markup as one ```run block, so the transcript (and the model,
+    on the next step) sees sallm's own protocol. Text with a ```run block, or nothing
+    parseable, is returned unchanged."""
+    text = text or ""
+    if _RUN_BLOCK_RE.search(text) or not has_tool_call_markup(text):
+        return text
+    commands = parse_tool_calls(text)
+    if not commands:
+        return text
+    prose = strip_tool_call_markup(text)
+    block = "```run\n" + "\n".join(shlex.join(argv) for argv in commands) + "\n```"
+    return f"{prose}\n\n{block}" if prose else block
+
+
+def strip_tool_call_markup(text) -> str:
+    """*text* without ``<tool_call>`` blocks (or a bare ``<function=…>`` call)."""
+    text = _TOOL_CALL_RE.sub("", text or "")
+    text = _XML_FUNCTION_RE.sub("", text)
+    return text.strip()
 
 
 def parse_file_blocks(text) -> dict[str, str]:

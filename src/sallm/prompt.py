@@ -63,7 +63,14 @@ EARLY_ANSWER_NUDGE = (
     "Emit a ```run block now. Do not answer the user yet."
 )
 
+MALFORMED_TOOL_NUDGE = (
+    "Your reply contained a <tool_call> that could not be run: tools are only called with a "
+    "```run block, one command per line, e.g.\n```run\ntoolname --flag \"value\"\n```\n"
+    "Emit the ```run block now, or answer the user in plain text."
+)
+
 RESULTS_PREFIX = "Tool results:\n"
+TURN_NOTES_PREFIX = "[Turn notes]\n"
 VISION_INSTRUCTION = """Images may appear in two places. Treat them differently.
 
 Question: an image on a user message is part of what they are asking.
@@ -204,6 +211,7 @@ class Prompt:
     MULTI_STEP_OFF = MULTI_STEP_OFF
     CONTINUE_NUDGE = CONTINUE_NUDGE
     EARLY_ANSWER_NUDGE = EARLY_ANSWER_NUDGE
+    MALFORMED_TOOL_NUDGE = MALFORMED_TOOL_NUDGE
     RESULTS_PREFIX = RESULTS_PREFIX
     REMAINING_NUDGE = REMAINING_NUDGE
     SOFT_LIMIT_NUDGE = SOFT_LIMIT_NUDGE
@@ -233,7 +241,14 @@ class Prompt:
     def policy(self) -> str:
         return self.MULTI_STEP_ON if self.multi_step else self.MULTI_STEP_OFF
 
-    def system(self, *, vision: bool = False) -> str:
+    def system(self, *, vision: bool = False, include_turn: bool = True) -> str:
+        """Full system text.
+
+        ``include_turn=False`` leaves out the parts that change from turn to
+        turn (the goal and the vision instruction), so the system message stays
+        byte-identical across a session and the server can reuse its KV cache.
+        Those parts then go in ``turn_notes()``, placed after the history.
+        """
         converse_extra = ""
         if self.compiled and self.compiled.instructions.get("converse"):
             converse_extra = str(self.compiled.instructions["converse"]).strip()
@@ -255,7 +270,7 @@ class Prompt:
             parts.append(self.extra.rstrip())
         if self.skill_prompt:
             parts.append(self.skill_prompt)
-        if self.goal:
+        if self.goal and include_turn:
             parts.append(f"Current goal: {self.goal}")
         parts.append(base)
         # Converse last so the compiled instruction is what the student sees
@@ -266,9 +281,20 @@ class Prompt:
         # trace off the answer" nudge put it in budgets.think_hint.
         if think_on(self.think) and self.think_hint:
             parts.append(self.think_hint)
-        if vision:
+        if vision and include_turn:
             parts.append(vision_instruction(self.compiled))
         return "\n\n".join(parts)
+
+    def turn_notes(self, *, vision: bool = False) -> str:
+        """Per-turn text left out of ``system(include_turn=False)``."""
+        parts = []
+        if self.goal:
+            parts.append(f"Current goal: {self.goal}")
+        if vision:
+            parts.append(vision_instruction(self.compiled))
+        if not parts:
+            return ""
+        return TURN_NOTES_PREFIX + "\n\n".join(parts)
 
     def as_dict(self) -> dict:
         return {

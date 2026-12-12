@@ -11,11 +11,15 @@ from sallm.llm import complete
 from sallm.messages import assistant, user
 from sallm.models import react_kwargs
 from sallm.receipt import compile_prompt_messages
+from sallm.prompt import MALFORMED_TOOL_NUDGE
 from sallm.tools import (
     ToolResult,
     format_observations,
+    has_tool_call_markup,
+    normalize_tool_calls,
     prepare_commands,
     run_many,
+    strip_tool_call_markup,
 )
 
 
@@ -23,8 +27,9 @@ _TOOL_FENCE_RE = re.compile(r"```(?:run|file)\b.*?(?:```|\Z)", re.DOTALL | re.IG
 
 
 def strip_tool_fences(text: str) -> str:
-    """Drop ```run / ```file blocks (closed or cut off) from a final answer."""
-    return _TOOL_FENCE_RE.sub("", text or "").strip()
+    """Drop ```run / ```file blocks and ``<tool_call>`` markup (closed or cut off) from a final
+    answer."""
+    return strip_tool_call_markup(_TOOL_FENCE_RE.sub("", text or ""))
 
 
 def apply_stack_decision(repo, session_id: str, decision: ControlDecision, registry):
@@ -198,12 +203,17 @@ class TurnRunner:
         soft = self._soft_limit()
         soft_fired = False
         tool_steps = 0
+        malformed_nudged = False
         for _ in range(self.agent.max_steps):
             # Rebuild view each iteration from full transcript + last receipt memory.
             view, receipt = self._view()
             self.agent.last_receipt = receipt
             result, step_metrics, turn_metrics = self._complete(view, turn_metrics)
             content = result.get("content") or ""
+            if tools:
+                # Native <tool_call> markup becomes a ```run block, so it runs and the
+                # transcript keeps teaching the text protocol.
+                content = normalize_tool_calls(content)
             results = (
                 self._prepare_and_run_tools(content, tools) if tools else []
             )
@@ -248,6 +258,33 @@ class TurnRunner:
                 if tr is not None:
                     tr.rejected(content, nudge=nudge)
                 continue
+
+            if tools and has_tool_call_markup(content):
+                # A tool call nothing could parse: ask once for a ```run block; after
+                # that, never hand the raw markup to the user.
+                if not malformed_nudged:
+                    malformed_nudged = True
+                    nudge = getattr(
+                        self.agent.prompt, "MALFORMED_TOOL_NUDGE", MALFORMED_TOOL_NUDGE
+                    )
+                    self.agent.messages.append(assistant(content))
+                    self.agent.messages.append(user(nudge))
+                    steps.append(
+                        {
+                            "kind": "rejected",
+                            "raw": content,
+                            "nudge": nudge,
+                            "metrics": step_metrics,
+                        }
+                    )
+                    tr = self.agent.trace
+                    if tr is not None:
+                        tr.rejected(content, nudge=nudge)
+                    continue
+                content = strip_tool_fences(content) or (
+                    "I tried to call a tool but the call was malformed. "
+                    "Ask again and I will retry."
+                )
 
             steps.append(
                 {

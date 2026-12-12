@@ -11,6 +11,12 @@ from sallm.context import estimate_tokens
 from sallm.memory.types import VectorHit
 from sallm.messages import assistant, system, user
 from sallm.models import ModelProfile
+from sallm.prompt import RESULTS_PREFIX
+
+# Marks the user message that starts a turn (set by Agent.ask).
+TURN_QUESTION_KEY = "sallm_turn_question"
+# Marks the per-turn context message built by compile_prompt_messages.
+TURN_CONTEXT_KEY = "sallm_turn_context"
 
 
 @dataclass
@@ -66,16 +72,114 @@ def _fit(text: str, budget: int) -> tuple[str, int, bool]:
     return trimmed, estimate_tokens(trimmed), True
 
 
+def _stable_system(prompt) -> str:
+    """System text without per-turn parts, for Prompt-likes that support it."""
+    try:
+        return prompt.system(include_turn=False)
+    except TypeError:
+        return prompt.system()
+
+
+def _turn_notes(prompt, *, vision: bool) -> str:
+    fn = getattr(prompt, "turn_notes", None)
+    return fn(vision=vision) if fn is not None else ""
+
+
+def _message_text(msg: dict) -> str:
+    content = msg.get("content") or ""
+    return content if isinstance(content, str) else ""
+
+
+def _turn_start(rest: list[dict]) -> int | None:
+    """Index of this turn's question in ``rest``.
+
+    The Agent marks it with TURN_QUESTION_KEY. Without a mark, the newest user
+    message that is not a tool result.
+    """
+    for index in range(len(rest) - 1, -1, -1):
+        if rest[index].get(TURN_QUESTION_KEY):
+            return index
+    for index in range(len(rest) - 1, -1, -1):
+        msg = rest[index]
+        if (msg.get("role") or "user") == "user" and not _message_text(
+            msg
+        ).startswith(RESULTS_PREFIX):
+            return index
+    return None
+
+
+def _stable_start(costs: list[int], budget: int, step: int) -> int | None:
+    """First message to keep so the history fits ``budget``, moving in steps.
+
+    Candidate starts are the first message after each multiple of ``step``
+    tokens. These depend only on earlier messages, which never change, so the
+    start stays put while the history grows and then jumps by about ``step``
+    tokens at once. Between jumps the prompt start is identical and the server
+    reuses its KV cache. None when not even the last step fits.
+    """
+    total = sum(costs)
+    if total <= budget:
+        return 0
+    step = max(1, int(step))
+    cum = 0
+    bucket = 0
+    suffix = total
+    for index, cost in enumerate(costs):
+        current = cum // step
+        if current > bucket:
+            bucket = current
+            if suffix <= budget:
+                return index
+        cum += cost
+        suffix -= cost
+    return None
+
+
+def _newest_first(rest: list[dict], budget: int, image_tokens: int):
+    """Keep the newest messages that fit; trim the newest one if it alone is too big."""
+    kept: list[dict] = []
+    hist_tokens = 0
+    charged_question = False
+    for msg in reversed(rest):
+        content = _message_text(msg)
+        extra = 0
+        if _question_attachments(msg) and not charged_question:
+            extra = image_tokens
+            charged_question = True
+        t = estimate_tokens(content) + 2 + extra
+        if hist_tokens + t > budget and kept:
+            break
+        if hist_tokens + t > budget and not kept:
+            content, t, _ = _fit(content, max(0, budget - extra))
+            t += extra
+            kept.append(_copy_message(msg, content))
+            hist_tokens += t
+            break
+        kept.append(_copy_message(msg, content))
+        hist_tokens += t
+    kept.reverse()
+    return kept, hist_tokens
+
+
 def compile_prompt_messages(
     *,
     profile: ModelProfile,
-    prompt,  # Prompt-like: .system()
+    prompt,  # Prompt-like: .system(), optionally .turn_notes()
     recent_messages: list[dict],
     hits: list[VectorHit],
     retrieval_budget: int | None = None,
     history_budget: int | None = None,
 ) -> tuple[list[dict], ContextReceipt]:
-    """Assemble system + memory + recent history under the profile budget."""
+    """Assemble the prompt under the profile budget, cache-friendly.
+
+    Order: system (same for the whole session) → history (only grows, and is
+    dropped from the front in steps) → one turn-context message (retrieved
+    memory, goal, vision notes) → this turn's question and its tool steps.
+
+    Everything that changes between turns comes after the history, so a
+    server with prefix caching (llama.cpp, Ollama, vLLM) only recomputes the
+    newest messages instead of the whole conversation.
+    """
     receipt = ContextReceipt(
         profile=profile.model,
         profile_version=profile.version,
@@ -83,13 +187,16 @@ def compile_prompt_messages(
     )
     messages: list[dict] = []
 
-    sys_text = prompt.system()
+    sys_text = _stable_system(prompt)
     sys_text, sys_tok, sys_trim = _fit(sys_text, profile.prompt_budget)
     messages.append(system(sys_text))
     receipt.sections.append(
         SectionSpend("system", sys_tok, True, "trimmed" if sys_trim else "")
     )
     used = sys_tok
+    notes_text = _turn_notes(prompt, vision=False)
+    notes_tok = estimate_tokens(notes_text)
+    used += notes_tok
 
     r_budget = (
         retrieval_budget
@@ -110,11 +217,11 @@ def compile_prompt_messages(
                 "chars": len(h.text),
             }
         )
+    mem_text = ""
     if mem_parts:
         mem_text = "[Retrieved memory]\n" + "\n---\n".join(mem_parts)
         mem_text, mem_tok, mem_trim = _fit(mem_text, r_budget)
         if mem_text:
-            messages.append(user(mem_text))
             used += mem_tok
             receipt.sections.append(
                 SectionSpend(
@@ -135,47 +242,65 @@ def compile_prompt_messages(
     rest = list(recent_messages)
     if rest and rest[0].get("role") == "system":
         rest = rest[1:]
-    kept: list[dict] = []
-    hist_tokens = 0
-    charged_question = False
-    for msg in reversed(rest):
-        content = msg.get("content") or ""
-        if not isinstance(content, str):
-            content = ""
-        extra = 0
-        questions = _question_attachments(msg)
-        if questions and not charged_question:
-            extra = int(profile.image_tokens or 0)
-            charged_question = True
-        t = estimate_tokens(content) + 2 + extra
-        if hist_tokens + t > h_budget and kept:
-            break
-        if hist_tokens + t > h_budget and not kept:
-            content, t, _ = _fit(content, max(0, h_budget - extra))
-            t += extra
-            kept.append(_copy_message(msg, content))
-            hist_tokens += t
-            break
-        kept.append(_copy_message(msg, content))
-        hist_tokens += t
-    kept.reverse()
+    image_tokens = int(profile.image_tokens or 0)
+    image_extra = image_tokens if any(_question_attachments(m) for m in rest) else 0
+    costs = [estimate_tokens(_message_text(m)) + 2 for m in rest]
+    step = int(getattr(profile, "history_step_tokens", 0) or 0) or max(
+        1, h_budget // 4
+    )
+    start = _stable_start(costs, h_budget - image_extra, step)
+    if start is not None:
+        kept = [_copy_message(m, _message_text(m)) for m in rest[start:]]
+        hist_tokens = sum(costs[start:]) + image_extra
+    else:
+        kept, hist_tokens = _newest_first(rest, h_budget, image_tokens)
     omitted = max(0, len(rest) - len(kept))
     receipt.omitted_messages = omitted
-    messages.extend(kept)
     used += hist_tokens
-    question, context, dropped = choose_images(messages, hits)
-    if question is not None or context is not None:
-        sys_text, sys_tok, sys_trim = _fit(
-            prompt.system(vision=True), profile.prompt_budget
-        )
-        messages[0] = system(sys_text)
-        used += sys_tok - receipt.sections[0].tokens
-        receipt.sections[0] = SectionSpend(
-            "system", sys_tok, True, "trimmed" if sys_trim else ""
-        )
-    messages, context_tokens = _apply_images(
-        messages, question, context, profile.image_tokens
+
+    # The turn context goes right before this turn's question, so it is the
+    # first thing that differs from the previous turn's prompt.
+    q_index = _turn_start(rest)
+    if q_index is None:
+        at = len(kept)
+    else:
+        at = max(0, q_index - omitted)
+    context_at = 1 + at
+    messages.extend(kept[:at])
+    messages.append(
+        {"role": "user", "content": mem_text, TURN_CONTEXT_KEY: True}
     )
+    messages.extend(kept[at:])
+
+    question, context, dropped = choose_images(messages, hits)
+    vision = question is not None or context is not None
+    if vision:
+        if hasattr(prompt, "turn_notes"):
+            vision_notes = _turn_notes(prompt, vision=True)
+            used += estimate_tokens(vision_notes) - notes_tok
+            notes_text = vision_notes
+            notes_tok = estimate_tokens(vision_notes)
+        else:
+            sys_text, sys_tok, sys_trim = _fit(
+                prompt.system(vision=True), profile.prompt_budget
+            )
+            messages[0] = system(sys_text)
+            used += sys_tok - receipt.sections[0].tokens
+            receipt.sections[0] = SectionSpend(
+                "system", sys_tok, True, "trimmed" if sys_trim else ""
+            )
+    messages[context_at] = {
+        "role": "user",
+        "content": "\n\n".join(part for part in (mem_text, notes_text) if part),
+        TURN_CONTEXT_KEY: True,
+    }
+    messages, context_tokens = _apply_images(
+        messages, question, context, profile.image_tokens, context_at=context_at
+    )
+    if not messages[context_at].get("content"):
+        del messages[context_at]
+    if notes_text:
+        receipt.sections.append(SectionSpend("turn_notes", notes_tok, True, ""))
     if context_tokens:
         used += context_tokens
         for index, section in enumerate(receipt.sections):
@@ -276,7 +401,7 @@ def _image_filename(att: dict) -> str:
 def _current_turn_contexts(messages: list[dict]) -> list[dict]:
     """Context images on the newest user message. Older turns are left alone."""
     for msg in reversed(messages):
-        if (msg.get("role") or "user") != "user":
+        if (msg.get("role") or "user") != "user" or msg.get(TURN_CONTEXT_KEY):
             continue
         content = msg.get("content") or ""
         if isinstance(content, str) and content.startswith("[Retrieved memory]"):
@@ -347,12 +472,17 @@ def _plain(msg: dict) -> dict:
     return user(content)
 
 
-def _apply_images(messages, question, context, image_tokens: int):
-    """Return LLM messages (no attachment side channel) and context image tokens."""
+def _apply_images(messages, question, context, image_tokens: int, *, context_at=None):
+    """Return LLM messages (no attachment side channel) and context image tokens.
+
+    ``context_at`` is the index of the turn-context message; a context image
+    goes there. Without it, the first ``[Retrieved memory]`` message, or a new
+    one after the system message.
+    """
     q_index = question[0] if question else None
     q_att = question[1] if question else None
     out = []
-    retrieval_at = None
+    retrieval_at = context_at
     for index, msg in enumerate(messages):
         content = msg.get("content") or ""
         if not isinstance(content, str):
@@ -389,6 +519,9 @@ def _apply_images(messages, question, context, image_tokens: int):
             text = host.get("content") or ""
             if not isinstance(text, str):
                 text = ""
+            if not text.startswith("[Retrieved memory]"):
+                head = "[Retrieved memory]\n" + (caption or f"[image {label}]")
+                text = f"{head}\n\n{text}" if text else head
             out[retrieval_at] = {
                 "role": "user",
                 "content": content_parts(text, [context]),
