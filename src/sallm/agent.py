@@ -45,7 +45,7 @@ from .models import (
     resolve_model_profile,
 )
 from .prompt import CompiledProfile, Prompt, caption_instruction, vision_control_rules
-from .receipt import ContextReceipt
+from .receipt import TURN_QUESTION_KEY, ContextReceipt
 from .skills import SkillRegistry
 from .state import SessionRepository
 from .tools import normalize_registry, tool_descriptions
@@ -189,7 +189,7 @@ class Agent:
                 self.repo, self.vector_store, self.embedder, gate=gate
             )
             self.indexer.flush_unindexed(self.session_id)
-            self.hyde = HyDE(self.profile)
+            self.hyde = HyDE(self.profile.helper())
             self._load_transcript()
 
         ctrl_i = None
@@ -201,7 +201,7 @@ class Agent:
             ingest_i = _nonempty(
                 compiled_profile.instructions.get("ingest")
             ) or _nonempty(compiled_profile.instructions.get("remember"))
-        self.controller = Controller(self.profile, instruction=ctrl_i)
+        self.controller = Controller(self.profile.helper(), instruction=ctrl_i)
         self.extractor = MemoryExtractor(self.profile, instruction=ext_i)
         self.ingest_interpreter = MemoryExtractor(
             self.profile, instruction=ingest_i or INGEST_INSTRUCTION
@@ -624,6 +624,9 @@ class Agent:
             )
             attachments.append(row.as_dict())
         message = user(text)
+        # Marks where this turn starts: compile_prompt_messages puts the
+        # per-turn context (memory, goal) just before it. Never sent to the LLM.
+        message[TURN_QUESTION_KEY] = True
         if attachments:
             message["attachments"] = attachments
         self.messages.append(message)

@@ -83,7 +83,21 @@ class ModelProfile:
     # text): ReAct calls also offer one native ``run`` function, whose calls come back as a ```run
     # block in the reply (see sallm.tools.native). JSON calls (control, extraction) never get it.
     native_run_tool: bool = False
+    # Model for the small JSON helper calls (controller, HyDE). None = ``model``.
+    # A different model keeps these calls from evicting the chat model's KV
+    # cache on servers with one slot per model (Ollama's default).
+    helper_model: str | None = None
+    # History is dropped in steps of this many tokens, oldest first, so the
+    # start of the history stays put across turns and the server can reuse its
+    # KV cache. 0 = a quarter of the history budget.
+    history_step_tokens: int = 0
     version: str = "gemma4-e4b-v1"
+
+    def helper(self) -> "ModelProfile":
+        """This profile with ``model`` set to ``helper_model`` when one is set."""
+        if not self.helper_model:
+            return self
+        return replace(self, model=self.helper_model)
 
     def complete_kwargs(self, *, max_tokens: int, json_mode: bool = False) -> dict:
         """Kwargs for ``sallm.llm.complete`` besides model/messages/api_base."""

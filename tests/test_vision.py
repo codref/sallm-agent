@@ -116,7 +116,9 @@ def test_compile_places_question_and_context_images(tmp_path):
         recent_messages=history,
         hits=[],
     )
-    assert VISION_INSTRUCTION.splitlines()[0] in messages[0]["content"]
+    # Vision instructions go in the turn context, so the system message stays
+    # the same on turns with and without images (KV cache reuse).
+    assert VISION_INSTRUCTION.splitlines()[0] not in messages[0]["content"]
     question = messages[-1]
     assert _has_image(question)
     assert question["content"][0]["text"] == "what colors?"
@@ -127,6 +129,8 @@ def test_compile_places_question_and_context_images(tmp_path):
         and str(m["content"][0].get("text") or "").startswith("[Retrieved memory]")
     )
     assert _has_image(context)
+    assert VISION_INSTRUCTION.splitlines()[0] in context["content"][0]["text"]
+    assert messages.index(context) == len(messages) - 2
     assert "ref.png" not in question["content"][0]["text"]
     history_section = next(s for s in receipt.sections if s.name == "history")
     assert history_section.tokens >= 280
