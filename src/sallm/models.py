@@ -56,6 +56,11 @@ class ModelProfile:
     api_key: str | None = None
     # Optional HTTP headers (User-Agent, routing ids). Not part of a profile.
     extra_headers: dict | None = None
+    # Conversation id sent as X-Session-Id on the main (ReAct) calls only, so a
+    # server with several KV slots (sallm-server) keeps this conversation in
+    # its own slot. Helper calls (controller, extraction) leave it out and so
+    # do not take the conversation's slot. Not part of a profile.
+    session_id_header: str | None = None
     # Soft prompt budget for the main ReAct call (estimated tokens).
     prompt_budget: int = 4096
     max_output_tokens: int = 1024
@@ -121,6 +126,9 @@ def react_kwargs(profile: ModelProfile, *, max_tokens: int) -> dict:
     when the profile asks for it. Kept outside ``complete_kwargs`` so subclasses overriding that
     method with its original signature keep working."""
     kw = profile.complete_kwargs(max_tokens=max_tokens)
+    session = getattr(profile, "session_id_header", None)
+    if session:
+        kw["extra_headers"] = {**(kw.get("extra_headers") or {}), "X-Session-Id": session}
     if getattr(profile, "native_run_tool", False):
         kw["run_tool"] = True
     return kw

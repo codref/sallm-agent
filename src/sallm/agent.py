@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from . import metrics as metrics_mod
+from . import server as server_mod
 from .attachments import (
     attachment_row_id,
     content_parts,
@@ -103,6 +104,8 @@ class Agent:
         memory_gate: bool | None = None,
         extract_mode: str | None = None,
         embedder=None,
+        send_session_id: bool | None = None,
+        fit_window: bool | None = None,
     ):
         self.model = model or DEFAULT_MODEL
         self.api_base = api_base or DEFAULT_API_BASE
@@ -137,6 +140,16 @@ class Agent:
             self.profile = replace(self.profile, extra_headers=self.extra_headers)
         if think is not None:
             self.profile = replace(self.profile, think=coerce_think(think))
+        # A local sallm-server: keep this conversation in its own KV slot and
+        # size the budgets to the window it serves. None = only when the
+        # server is on this machine or the local network.
+        local = server_mod.is_local(self.profile.api_base)
+        if send_session_id if send_session_id is not None else local:
+            self.profile = replace(self.profile, session_id_header=session_id or "default")
+        if fit_window if fit_window is not None else local:
+            window = server_mod.served_window(self.profile.api_base, self.profile.model)
+            if window:
+                self.profile = server_mod.fit_to_window(self.profile, window)
         self.extract_mode = normalize_extract_mode(extract_mode)
 
         if retrieval is not None:
