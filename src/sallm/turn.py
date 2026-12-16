@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 
@@ -11,7 +12,12 @@ from sallm.llm import complete
 from sallm.messages import assistant, user
 from sallm.models import react_kwargs
 from sallm.receipt import compile_prompt_messages
-from sallm.prompt import MALFORMED_TOOL_NUDGE
+from sallm.prompt import (
+    MALFORMED_TOOL_ANSWER,
+    MALFORMED_TOOL_NUDGE,
+    NO_TOOLS_NUDGE,
+    REPEAT_FAILURE_ERROR,
+)
 from sallm.tools import (
     ToolResult,
     format_observations,
@@ -23,7 +29,51 @@ from sallm.tools import (
 )
 
 
+_log = logging.getLogger("sallm.turn")
 _TOOL_FENCE_RE = re.compile(r"```(?:run|file)\b.*?(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+_RUN_FENCE_RE = re.compile(r"```run\b", re.IGNORECASE)
+
+#: Failures of the same call per turn before further identical calls are refused.
+REPEAT_FAILURE_LIMIT = 2
+
+_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def call_key(argv) -> tuple:
+    """Identity of a tool call for the repeat-failure guard.
+
+    Tool name, positional args in order, and ``--flag value`` pairs as a set,
+    leaving out flags with a numeric value (``--max-chars 30000``, timeouts):
+    changing a limit does not make a failing call a different call.
+    """
+    argv = list(argv or [])
+    if not argv:
+        return ()
+    positional, pairs = [], set()
+    i = 1
+    while i < len(argv):
+        tok = str(argv[i])
+        if tok.startswith("--"):
+            name, eq, inline = tok.partition("=")
+            if eq:
+                value = inline
+            elif i + 1 < len(argv) and not str(argv[i + 1]).startswith("--"):
+                value = str(argv[i + 1])
+                i += 1
+            else:
+                value = None
+            if value is None or not _NUMBER_RE.match(value):
+                pairs.add((name, value))
+        else:
+            positional.append(tok)
+        i += 1
+    return (str(argv[0]), tuple(positional), frozenset(pairs))
+
+
+def _last_line(text: str, limit: int = 200) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    line = lines[-1] if lines else "unknown error"
+    return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
 def strip_tool_fences(text: str) -> str:
@@ -99,7 +149,7 @@ class TurnRunner:
                 stderr=r.stderr,
                 returncode=r.returncode,
                 intermediate=r.intermediate,
-                elapsed_ms=per,
+                elapsed_ms=r.elapsed_ms or per,
             )
         return results
 
@@ -118,9 +168,48 @@ class TurnRunner:
                 ]
             if not prepared.commands:
                 return []
-            return self._run_tools(prepared.commands, tools)
+            return self._run_guarded(prepared.commands, tools)
         finally:
             prepared.cleanup()
+
+    def _repeat_limit(self):
+        try:
+            return int(getattr(self.agent, "repeat_failure_limit", REPEAT_FAILURE_LIMIT) or 0)
+        except (TypeError, ValueError):
+            return REPEAT_FAILURE_LIMIT
+
+    def _run_guarded(self, commands, tools):
+        """Run commands, refusing any that already failed ``repeat_failure_limit``
+        times this turn (same tool and arguments, numeric flags ignored)."""
+        limit = self._repeat_limit()
+        failures = self.__dict__.setdefault("_failures", {})
+        if limit <= 0:
+            return self._run_tools(commands, tools)
+        refused: dict[int, ToolResult] = {}
+        to_run = []
+        for i, cmd in enumerate(commands):
+            seen = failures.get(call_key(cmd))
+            if seen and seen[0] >= limit:
+                text = getattr(self.agent.prompt, "REPEAT_FAILURE_ERROR", REPEAT_FAILURE_ERROR)
+                refused[i] = ToolResult(
+                    name=cmd[0] if cmd else "",
+                    command=list(cmd),
+                    error=text.format(count=seen[0], last=seen[1]),
+                    returncode=-1,
+                )
+                tr = self.agent.trace
+                if tr is not None and hasattr(tr, "repeat_refused"):
+                    tr.repeat_refused(list(cmd), seen[0])
+            else:
+                to_run.append((i, cmd))
+        ran = self._run_tools([c for _, c in to_run], tools) if to_run else []
+        for (i, cmd), result in zip(to_run, ran):
+            if result.error or result.returncode != 0:
+                key = call_key(cmd)
+                count = failures.get(key, (0, ""))[0] + 1
+                failures[key] = (count, _last_line(result.observation))
+            refused[i] = result
+        return [refused[i] for i in range(len(commands))]
 
     def _record_action(self, content, result, step_metrics, results):
         observation = format_observations(results)
@@ -156,6 +245,7 @@ class TurnRunner:
                     "observation": r.observation,
                     "intermediate": r.intermediate,
                     "returncode": r.returncode,
+                    "elapsed_ms": round(getattr(r, "elapsed_ms", 0.0) or 0.0, 1),
                 }
                 for r in results
             ],
@@ -198,6 +288,7 @@ class TurnRunner:
         loop continues.
         """
         steps = []
+        self._failures = {}
         acted = False
         awaiting_continue = False
         soft = self._soft_limit()
@@ -259,13 +350,22 @@ class TurnRunner:
                     tr.rejected(content, nudge=nudge)
                 continue
 
-            if tools and has_tool_call_markup(content):
-                # A tool call nothing could parse: ask once for a ```run block; after
-                # that, never hand the raw markup to the user.
+            if has_tool_call_markup(content) or (not tools and _RUN_FENCE_RE.search(content)):
+                # A tool call nothing could parse (or any call when the turn has no
+                # tools): ask once for a ```run block / a plain answer; after that,
+                # never hand the raw markup to the user.
+                _log.warning(
+                    "session %s: unparseable tool call (%s): %r",
+                    getattr(self.agent, "session_id", "?"),
+                    "nudging" if not malformed_nudged else "giving up",
+                    content[:600],
+                )
                 if not malformed_nudged:
                     malformed_nudged = True
-                    nudge = getattr(
-                        self.agent.prompt, "MALFORMED_TOOL_NUDGE", MALFORMED_TOOL_NUDGE
+                    nudge = (
+                        getattr(self.agent.prompt, "MALFORMED_TOOL_NUDGE", MALFORMED_TOOL_NUDGE)
+                        if tools
+                        else getattr(self.agent.prompt, "NO_TOOLS_NUDGE", NO_TOOLS_NUDGE)
                     )
                     self.agent.messages.append(assistant(content))
                     self.agent.messages.append(user(nudge))
@@ -281,9 +381,8 @@ class TurnRunner:
                     if tr is not None:
                         tr.rejected(content, nudge=nudge)
                     continue
-                content = strip_tool_fences(content) or (
-                    "I tried to call a tool but the call was malformed. "
-                    "Ask again and I will retry."
+                content = strip_tool_fences(content) or getattr(
+                    self.agent.prompt, "MALFORMED_TOOL_ANSWER", MALFORMED_TOOL_ANSWER
                 )
 
             steps.append(

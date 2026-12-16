@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 
 from sallm import metrics as metrics_mod
@@ -9,7 +10,7 @@ from sallm.llm import complete
 from sallm.messages import assistant, user
 from sallm.models import react_kwargs
 from sallm.receipt import hydrate_llm_messages
-from sallm.prompt import MALFORMED_TOOL_NUDGE
+from sallm.prompt import MALFORMED_TOOL_ANSWER, MALFORMED_TOOL_NUDGE, NO_TOOLS_NUDGE
 from sallm.tools import (
     ToolResult,
     format_observations,
@@ -19,6 +20,9 @@ from sallm.tools import (
     run_many,
 )
 
+
+
+_RUN_FENCE_RE = re.compile(r"```run\b", re.IGNORECASE)
 
 def _prepare_and_run(agent, content, tr):
     prepared = prepare_commands(content)
@@ -49,7 +53,7 @@ def _prepare_and_run(agent, content, tr):
                         stderr=r.stderr,
                         returncode=r.returncode,
                         intermediate=r.intermediate,
-                        elapsed_ms=per,
+                        elapsed_ms=r.elapsed_ms or per,
                     )
         return results
     finally:
@@ -142,6 +146,7 @@ def ask_legacy(agent, user_text: str, images=None):
                             "observation": r.observation,
                             "intermediate": r.intermediate,
                             "returncode": r.returncode,
+                            "elapsed_ms": round(getattr(r, "elapsed_ms", 0.0) or 0.0, 1),
                         }
                         for r in results
                     ],
@@ -177,10 +182,16 @@ def ask_legacy(agent, user_text: str, images=None):
             if tr is not None:
                 tr.rejected(content, nudge=nudge)
             continue
-        if agent.tools and has_tool_call_markup(content):
+        if has_tool_call_markup(content) or (
+            not agent.tools and _RUN_FENCE_RE.search(content)
+        ):
             if not malformed_nudged:
                 malformed_nudged = True
-                nudge = getattr(agent.prompt, "MALFORMED_TOOL_NUDGE", MALFORMED_TOOL_NUDGE)
+                nudge = (
+                    getattr(agent.prompt, "MALFORMED_TOOL_NUDGE", MALFORMED_TOOL_NUDGE)
+                    if agent.tools
+                    else getattr(agent.prompt, "NO_TOOLS_NUDGE", NO_TOOLS_NUDGE)
+                )
                 agent.messages.append(assistant(content))
                 agent.messages.append(user(nudge))
                 steps.append(
@@ -191,8 +202,8 @@ def ask_legacy(agent, user_text: str, images=None):
                 continue
             from sallm.turn import strip_tool_fences
 
-            content = strip_tool_fences(content) or (
-                "I tried to call a tool but the call was malformed. Ask again and I will retry."
+            content = strip_tool_fences(content) or getattr(
+                agent.prompt, "MALFORMED_TOOL_ANSWER", MALFORMED_TOOL_ANSWER
             )
         steps.append(
             {

@@ -67,6 +67,8 @@ Resume by reusing `state_path` + `session_id`.
 
 **Preload memory (meaning-first):** `agent.remember(text, source="…")` runs an ingest LLM prompt, stores English facts for retrieval, and does **not** fill the recent-history window. Use for shell-history blocks and other raw dumps that should answer ordinary-English questions later. See [docs/agent-instructions.md](docs/agent-instructions.md).
 
+**Usage hook:** `sallm.llm.set_usage_hook(fn)` calls `fn(event)` once for every LLM call, in the calling thread. The event holds `model`, `api_base`, `usage` (prompt, completion, total and reasoning tokens), `elapsed_ms`, `finish_reason`, `ok` and `error` (the exception class name). It also fires when a call raises. Exceptions raised inside the hook are logged and swallowed. Use it to keep a token ledger. Each step's `tool_calls` entry also carries `elapsed_ms`, the wall time of that tool's subprocess.
+
 ### VectorStore contract
 
 Implement `upsert` / `search` / `delete_session` / `close` (see `sallm.memory.types.VectorStore`). Default: `LanceVectorStore`. A future **pgvector** adapter can satisfy the same dataclasses (`VectorRecord`, `VectorQuery`, `VectorHit`) without changing the agent.

@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,7 +32,13 @@ _FILE_REF_RE = re.compile(rf"^@({_FILE_NAME})$")
 #   <tool_call><function=NAME><parameter=KEY>VALUE</parameter>...</function></tool_call>
 #   <tool_call>{"name": "NAME", "arguments": {...}}</tool_call>
 # A cut-off reply may lack the closing tag.
+#   <tool_call>NAME --flag value</tool_call>   (a command line; some models close with <tool_call>)
 _TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|\Z)", re.DOTALL | re.IGNORECASE)
+_TOOL_CALL_BODY_RE = re.compile(
+    r"<tool_call>(.*?)(?=<tool_call>|</tool_call>|\Z)", re.DOTALL | re.IGNORECASE
+)
+_STRAY_TAG_RE = re.compile(r"^</?[\w=.-]+>$")
+_BARE_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _XML_FUNCTION_RE = re.compile(
     r"<function=([^>\s]+)\s*>(.*?)(?:</function>|\Z)", re.DOTALL | re.IGNORECASE
 )
@@ -69,6 +76,7 @@ class ToolResult:
     stderr: str = ""
     returncode: int = 0
     error: str | None = None  # set when the command never ran (unknown tool, etc.)
+    elapsed_ms: float = 0.0  # wall time of the subprocess (0 when it never ran)
 
     @property
     def observation(self) -> str:
@@ -255,7 +263,9 @@ def parse_tool_calls(text) -> list[list[str]]:
     """
     text = text or ""
     commands: list[list[str]] = []
-    bodies = [m.group(1) for m in _TOOL_CALL_RE.finditer(text)]
+    # Each opener starts a body that ends at the next tag of either kind, so models that
+    # write ``<tool_call>`` as the closing tag too still give one body per call.
+    bodies = [m.group(1) for m in _TOOL_CALL_BODY_RE.finditer(text)]
     if not bodies and "<function=" in text.lower():
         bodies = [text]  # a bare <function=…> without the <tool_call> wrapper
     for body in bodies:
@@ -263,12 +273,34 @@ def parse_tool_calls(text) -> list[list[str]]:
         if stripped.startswith(("{", "[")):
             commands.extend(_parse_json_call(stripped))
             continue
+        found = False
         for fn in _XML_FUNCTION_RE.finditer(body):
+            found = True
             params = [
                 (m.group(1).strip(), m.group(2).strip("\n"))
                 for m in _XML_PARAM_RE.finditer(fn.group(2))
             ]
             commands.extend(_call_commands(fn.group(1), params))
+        if not found:
+            commands.extend(_bare_command_lines(body))
+    return commands
+
+
+def _bare_command_lines(body: str) -> list[list[str]]:
+    """Command lines written straight into a ``<tool_call>`` body (``toolname --flag v``).
+
+    Stray tags (``</run>``) are skipped; a body with any line that does not start with a
+    lowercase tool-style name is prose, not commands, and gives nothing.
+    """
+    commands: list[list[str]] = []
+    for line in (body or "").splitlines():
+        line = line.strip()
+        if not line or _STRAY_TAG_RE.match(line):
+            continue
+        argv = split_run_line(line)
+        if not argv or not _BARE_TOOL_NAME_RE.match(argv[0]):
+            return []
+        commands.append(argv)
     return commands
 
 
@@ -427,6 +459,7 @@ def run_tool(
     extra_args = list(extra_args or [])
     full_argv = list(tool.argv) + extra_args
     display = list(command) if command is not None else [tool.name, *extra_args]
+    started = time.perf_counter()
     try:
         proc = subprocess.run(
             full_argv,
@@ -440,6 +473,7 @@ def run_tool(
             stdout=proc.stdout or "",
             stderr=proc.stderr or "",
             returncode=proc.returncode,
+            elapsed_ms=(time.perf_counter() - started) * 1000,
         )
     except subprocess.TimeoutExpired:
         return ToolResult(
@@ -447,6 +481,7 @@ def run_tool(
             command=display,
             error=f"Error: tool '{tool.name}' timed out after {timeout}s",
             returncode=-1,
+            elapsed_ms=(time.perf_counter() - started) * 1000,
         )
     except OSError as exc:
         return ToolResult(

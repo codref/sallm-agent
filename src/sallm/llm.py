@@ -37,6 +37,32 @@ _EFFORT_SHARE = {
 }
 
 
+# Optional per-call usage observer (see :func:`set_usage_hook`).
+_usage_hook = None
+
+
+def set_usage_hook(fn):
+    """Install ``fn(event: dict)`` called once per LLM call, in the caller's thread.
+
+    ``event`` has ``model``, ``api_base``, ``usage`` (prompt/completion/total/
+    reasoning tokens), ``elapsed_ms``, ``finish_reason``, ``ok`` and ``error``
+    (exception class name or ``None``). Pass ``None`` to remove it. The hook
+    must be cheap; any exception it raises is logged and swallowed.
+    """
+    global _usage_hook
+    _usage_hook = fn
+
+
+def _report_usage(**event):
+    hook = _usage_hook
+    if hook is None:
+        return
+    try:
+        hook(event)
+    except Exception:  # noqa: BLE001 - observers never break a call
+        logger.debug("usage hook failed", exc_info=True)
+
+
 class ThinkingTruncated(Exception):
     """Thinking left no user-visible reply.
 
@@ -266,12 +292,24 @@ def _complete_once(model=None, messages=None, api_base=None, **kwargs):
         call_kwargs.get("max_tokens"),
         request_reasoning if request_reasoning is not None else call_kwargs.get("think"),
     )
-    response = completion(
-        model=model,
-        messages=messages,
-        api_base=api_base,
-        **call_kwargs,
-    )
+    try:
+        response = completion(
+            model=model,
+            messages=messages,
+            api_base=api_base,
+            **call_kwargs,
+        )
+    except Exception as exc:
+        _report_usage(
+            model=model,
+            api_base=api_base,
+            usage={},
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            finish_reason=None,
+            ok=False,
+            error=type(exc).__name__,
+        )
+        raise
     elapsed_ms = (time.perf_counter() - started) * 1000
 
     choice = response.choices[0].message
@@ -289,6 +327,16 @@ def _complete_once(model=None, messages=None, api_base=None, **kwargs):
         "total_tokens": getattr(usage_obj, "total_tokens", 0) or 0,
         "reasoning_tokens": reasoning_tokens,
     }
+
+    _report_usage(
+        model=model,
+        api_base=api_base,
+        usage=dict(usage),
+        elapsed_ms=elapsed_ms,
+        finish_reason=finish_reason,
+        ok=True,
+        error=None,
+    )
 
     # Reasoning on + no visible reply: the trace ate max_tokens (or the
     # provider omitted finish_reason). JSON tasks disable think when the

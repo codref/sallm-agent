@@ -69,6 +69,17 @@ MALFORMED_TOOL_NUDGE = (
     "Emit the ```run block now, or answer the user in plain text."
 )
 
+NO_TOOLS_NUDGE = (
+    "Your reply tried to call a tool, but no tools are available in this conversation, so "
+    "nothing ran. Answer the user in plain text now, without <tool_call> markup or ```run "
+    "blocks. If you cannot answer without a tool, say so briefly."
+)
+
+# Final answer when a reply was still only tool markup after the nudge.
+MALFORMED_TOOL_ANSWER = (
+    "I tried to call a tool but the call was malformed. Ask again and I will retry."
+)
+
 RESULTS_PREFIX = "Tool results:\n"
 TURN_NOTES_PREFIX = "[Turn notes]\n"
 VISION_INSTRUCTION = """Images may appear in two places. Treat them differently.
@@ -108,6 +119,13 @@ HARD_LIMIT_NUDGE = (
     "Step limit reached ({steps} tool steps). No more tools will run. "
     "Reply to the user in short plain text: what you did, what is still "
     "left, and what you need from them. Do not emit ```run or ```file blocks."
+)
+
+REPEAT_FAILURE_ERROR = (
+    "Error: not run. This call already failed {count} times this turn "
+    "(last error: {last}). Repeating it will fail the same way. Use what you "
+    "already have, try a different source or approach, or tell the user it "
+    "is not reachable."
 )
 
 REMAINING_NUDGE = (
@@ -212,6 +230,9 @@ class Prompt:
     CONTINUE_NUDGE = CONTINUE_NUDGE
     EARLY_ANSWER_NUDGE = EARLY_ANSWER_NUDGE
     MALFORMED_TOOL_NUDGE = MALFORMED_TOOL_NUDGE
+    NO_TOOLS_NUDGE = NO_TOOLS_NUDGE
+    MALFORMED_TOOL_ANSWER = MALFORMED_TOOL_ANSWER
+    REPEAT_FAILURE_ERROR = REPEAT_FAILURE_ERROR
     RESULTS_PREFIX = RESULTS_PREFIX
     REMAINING_NUDGE = REMAINING_NUDGE
     SOFT_LIMIT_NUDGE = SOFT_LIMIT_NUDGE

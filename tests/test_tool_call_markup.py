@@ -157,3 +157,49 @@ def test_turn_runner_nudges_once_then_strips_markup(monkeypatch):
     assert [s["kind"] for s in steps] == ["rejected", "final"]
     assert "<tool_call>" not in answer and answer
     assert "```run" in agent.messages[1]["content"]  # the nudge shows the expected format
+
+
+# What a model wrote in a Pawn voice turn: command lines, ``<tool_call>`` as closer too.
+BARE_LINES = (
+    "<tool_call>\nphone_places --help\n<tool_call>\n<tool_call>\nphone_events --since today\n"
+    "<tool_call>\n</run>\n</tool_call>"
+)
+
+
+def test_bare_command_lines_in_tool_call():
+    assert parse_tool_calls(BARE_LINES) == [
+        ["phone_places", "--help"],
+        ["phone_events", "--since", "today"],
+    ]
+    assert normalize_tool_calls(BARE_LINES) == (
+        "```run\nphone_places --help\nphone_events --since today\n```"
+    )
+    # Prose inside the tags is not a command.
+    assert parse_tool_calls("<tool_call>Let me look that up.</tool_call>") == []
+    assert parse_tool_calls("<tool_call>\ncalc 1\nThen I answer.\n</tool_call>") == []
+    assert strip_tool_fences(BARE_LINES) == ""
+
+
+def test_turn_runner_without_tools_never_returns_markup(monkeypatch):
+    from sallm.prompt import NO_TOOLS_NUDGE
+
+    call = "<tool_call>\n<function=phone_places>\n</function>\n</tool_call>"
+    runner, agent = _runner([call, "Non posso farlo senza accesso completo."], monkeypatch)
+    answer, steps, _, _ = runner.run_react(None, {}, {})
+    assert answer == "Non posso farlo senza accesso completo."
+    assert [s["kind"] for s in steps] == ["rejected", "final"]
+    assert agent.messages[1]["content"] == NO_TOOLS_NUDGE
+
+    runner, _ = _runner([call, "```run\nphone_places\n```"], monkeypatch)
+    answer, _, _, _ = runner.run_react(None, {}, {})
+    assert "<tool_call>" not in answer and "```run" not in answer and answer
+
+
+def test_no_tools_markup_keeps_prose_and_custom_fallback(monkeypatch):
+    runner, agent = _runner(["Ecco.\n<tool_call>x", "Ecco.\n<tool_call>x"], monkeypatch)
+    answer, _, _, _ = runner.run_react(None, {}, {})
+    assert answer == "Ecco."
+    runner, agent = _runner(["<tool_call>x", "<tool_call>x"], monkeypatch)
+    agent.prompt.MALFORMED_TOOL_ANSWER = "Non ci sono riuscito."
+    answer, _, _, _ = runner.run_react(None, {}, {})
+    assert answer == "Non ci sono riuscito."
