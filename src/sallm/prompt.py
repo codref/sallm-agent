@@ -64,8 +64,8 @@ EARLY_ANSWER_NUDGE = (
 )
 
 MALFORMED_TOOL_NUDGE = (
-    "Your reply contained a <tool_call> that could not be run: tools are only called with a "
-    "```run block, one command per line, e.g.\n```run\ntoolname --flag \"value\"\n```\n"
+    "Tools are only called with a ```run block: one command per line, closed with ```, and no "
+    "<tool_call> or </function> tags, e.g.\n```run\ntoolname --flag \"value\"\n```\n"
     "Emit the ```run block now, or answer the user in plain text."
 )
 
@@ -74,6 +74,13 @@ NO_TOOLS_NUDGE = (
     "nothing ran. Answer the user in plain text now, without <tool_call> markup or ```run "
     "blocks. If you cannot answer without a tool, say so briefly."
 )
+
+# Appended to MALFORMED_TOOL_NUDGE: what the reply held, in words (never the raw markup, so the
+# history does not keep a broken example).
+MALFORMED_TOOL_DETAIL = "Your reply had {what}, but no command line I could run."
+
+# The history keeps this in place of a reply whose tool call could not be read.
+UNREADABLE_CALL_TEXT = "(tool call could not be read)"
 
 # Final answer when a reply was still only tool markup after the nudge.
 MALFORMED_TOOL_ANSWER = (
@@ -232,6 +239,8 @@ class Prompt:
     MALFORMED_TOOL_NUDGE = MALFORMED_TOOL_NUDGE
     NO_TOOLS_NUDGE = NO_TOOLS_NUDGE
     MALFORMED_TOOL_ANSWER = MALFORMED_TOOL_ANSWER
+    MALFORMED_TOOL_DETAIL = MALFORMED_TOOL_DETAIL
+    UNREADABLE_CALL_TEXT = UNREADABLE_CALL_TEXT
     REPEAT_FAILURE_ERROR = REPEAT_FAILURE_ERROR
     RESULTS_PREFIX = RESULTS_PREFIX
     REMAINING_NUDGE = REMAINING_NUDGE

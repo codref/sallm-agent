@@ -1,0 +1,149 @@
+[
+ {
+  "name": "fence_closed_by_qwen_tags",
+  "text": "I have the full article. Before marking it read and closing the tab, here's the relevance call.\n\n```run\npulse_mark --pulse 3620ba185a --all --read\nbrowser_close --tab 474399462\n</function>\n</tool_call>",
+  "commands": [
+   [
+    "pulse_mark",
+    "--pulse",
+    "3620ba185a",
+    "--all",
+    "--read"
+   ],
+   [
+    "browser_close",
+    "--tab",
+    "474399462"
+   ]
+  ],
+  "answer": "I have the full article. Before marking it read and closing the tab, here's the relevance call."
+ },
+ {
+  "name": "fence_closed_by_qwen_tags_no_prose",
+  "text": "```run\nbrowser_open --url https://thehackernews.com/2026/12/critical-litellm-proxy-flaws-enable.html\nbrowser_open --url https://thehackernews.com/2026/12/hackers-exploit-eight-mitel-micollab.html\npulse_feed --pulse 3620ba185a --status unread --limit 10\n</function>\n</tool_call>",
+  "commands": [
+   [
+    "browser_open",
+    "--url",
+    "https://thehackernews.com/2026/12/critical-litellm-proxy-flaws-enable.html"
+   ],
+   [
+    "browser_open",
+    "--url",
+    "https://thehackernews.com/2026/12/hackers-exploit-eight-mitel-micollab.html"
+   ],
+   [
+    "pulse_feed",
+    "--pulse",
+    "3620ba185a",
+    "--status",
+    "unread",
+    "--limit",
+    "10"
+   ]
+  ],
+  "answer": ""
+ },
+ {
+  "name": "fence_closed_by_qwen_tags_then_fence",
+  "text": "Reading it.\n```run\nbrowser_open --url https://thehackernews.com/2026/12/critical-litellm-proxy-flaws-enable.html\n</function>\n</tool_call>\n```\nDone soon.",
+  "commands": [
+   [
+    "browser_open",
+    "--url",
+    "https://thehackernews.com/2026/12/critical-litellm-proxy-flaws-enable.html"
+   ]
+  ],
+  "answer": "Reading it.\n\nDone soon."
+ },
+ {
+  "name": "fence_unclosed_cut_off",
+  "text": "Opening it.\n```run\nbrowser_open --url https://thehackernews.com/2026/12/critical-litellm-proxy-flaws-enable.html\n",
+  "commands": [
+   [
+    "browser_open",
+    "--url",
+    "https://thehackernews.com/2026/12/critical-litellm-proxy-flaws-enable.html"
+   ]
+  ],
+  "answer": "Opening it."
+ },
+ {
+  "name": "fence_unclosed_then_prose",
+  "text": "```run\ncalc -e '6*7'\nThe answer will follow.",
+  "commands": [
+   [
+    "calc",
+    "-e",
+    "6*7"
+   ]
+  ],
+  "answer": "The answer will follow."
+ },
+ {
+  "name": "tool_call_as_its_own_closer_with_invented_tools",
+  "text": "<tool_call>\nphone_places --help\n<tool_call>\n<tool_call>\nplay_articles --help\n<tool_call>\n<tool_call>\nend --help\n<tool_call>\n</run>\n</tool_call>",
+  "commands": [
+   [
+    "phone_places",
+    "--help"
+   ],
+   [
+    "play_articles",
+    "--help"
+   ],
+   [
+    "end",
+    "--help"
+   ]
+  ],
+  "answer": "",
+  "unknown": [
+   "play_articles",
+   "end"
+  ]
+ },
+ {
+  "name": "function_with_dots_no_params",
+  "text": "<tool_call>. <function=phone_places>. </function>. </tool_call>.",
+  "commands": [
+   [
+    "phone_places"
+   ]
+  ],
+  "answer": "."
+ },
+ {
+  "name": "qwen_xml_inside_fence",
+  "text": "```run\n<tool_call>\n<function=calc>\n<parameter=expression>\n6*7\n</parameter>\n</function>\n</tool_call>\n```",
+  "commands": [
+   [
+    "calc",
+    "--expression",
+    "6*7"
+   ]
+  ],
+  "answer": ""
+ },
+ {
+  "name": "stray_closers_only",
+  "text": "Here is the summary.\n</function>\n</tool_call>",
+  "commands": [],
+  "answer": "Here is the summary."
+ },
+ {
+  "name": "clean_fence_with_file_block",
+  "text": "Saving.\n```file note\n# Title\n<tool_call> is just text here\n```\n```run\nnote_write --path Pawn/x.md --content-file @note\n```",
+  "commands": [
+   [
+    "note_write",
+    "--path",
+    "Pawn/x.md",
+    "--content-file",
+    "@note"
+   ]
+  ],
+  "answer": "Saving.",
+  "clean": true
+ }
+]

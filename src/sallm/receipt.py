@@ -242,6 +242,7 @@ def compile_prompt_messages(
     rest = list(recent_messages)
     if rest and rest[0].get("role") == "system":
         rest = rest[1:]
+    rest = _clean_history(rest, prompt)
     image_tokens = int(profile.image_tokens or 0)
     image_extra = image_tokens if any(_question_attachments(m) for m in rest) else 0
     costs = [estimate_tokens(_message_text(m)) + 2 for m in rest]
@@ -353,6 +354,33 @@ def _context_attachments(msg: dict) -> list[dict]:
             continue
         if (item.get("role") or "question") == "context":
             out.append(item)
+    return out
+
+
+def _clean_history(rest: list[dict], prompt) -> list[dict]:
+    """Past assistant replies as the model should see them: a tool call written in another dialect
+    (or a ```run block closed with ``</tool_call>``) in canonical ```run form, and markup that
+    leaked into an answer removed. A history of broken calls teaches the model to keep making
+    them; clean messages are left as they are, so the prompt prefix stays stable."""
+    from sallm.tools.calls import clean_history_text  # noqa: PLC0415
+
+    results_prefix = getattr(prompt, "RESULTS_PREFIX", "Tool results:")
+    unreadable = getattr(prompt, "UNREADABLE_CALL_TEXT", "(tool call could not be read)")
+    out: list[dict] = []
+    for index, msg in enumerate(rest):
+        text = msg.get("content")
+        if msg.get("role") != "assistant" or not isinstance(text, str) or not text:
+            out.append(msg)
+            continue
+        nxt = rest[index + 1] if index + 1 < len(rest) else None
+        action = bool(
+            nxt
+            and nxt.get("role") == "user"
+            and isinstance(nxt.get("content"), str)
+            and nxt["content"].startswith(results_prefix)
+        )
+        clean = clean_history_text(text, action=action, unreadable=unreadable)
+        out.append(msg if clean == text else {**msg, "content": clean})
     return out
 
 

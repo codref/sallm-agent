@@ -14,24 +14,22 @@ from sallm.models import react_kwargs
 from sallm.receipt import compile_prompt_messages
 from sallm.prompt import (
     MALFORMED_TOOL_ANSWER,
+    MALFORMED_TOOL_DETAIL,
     MALFORMED_TOOL_NUDGE,
     NO_TOOLS_NUDGE,
     REPEAT_FAILURE_ERROR,
+    UNREADABLE_CALL_TEXT,
 )
 from sallm.tools import (
     ToolResult,
     format_observations,
-    has_tool_call_markup,
-    normalize_tool_calls,
     prepare_commands,
     run_many,
-    strip_tool_call_markup,
 )
+from sallm.tools.calls import describe, read_calls
 
 
 _log = logging.getLogger("sallm.turn")
-_TOOL_FENCE_RE = re.compile(r"```(?:run|file)\b.*?(?:```|\Z)", re.DOTALL | re.IGNORECASE)
-_RUN_FENCE_RE = re.compile(r"```run\b", re.IGNORECASE)
 
 #: Failures of the same call per turn before further identical calls are refused.
 REPEAT_FAILURE_LIMIT = 2
@@ -77,9 +75,45 @@ def _last_line(text: str, limit: int = 200) -> str:
 
 
 def strip_tool_fences(text: str) -> str:
-    """Drop ```run / ```file blocks and ``<tool_call>`` markup (closed or cut off) from a final
-    answer."""
-    return strip_tool_call_markup(_TOOL_FENCE_RE.sub("", text or ""))
+    """Drop tool calls of any dialect (```run, ``<tool_call>``, ``<function=``, closed or cut off)
+    and ```file blocks from a final answer."""
+    return read_calls(text).answer
+
+
+def read_step(agent, content, tools):
+    """Read one model reply. A call in another dialect (or a ```run block closed with
+    ``</tool_call>``) becomes the canonical ```run form, so it runs and the history keeps
+    teaching sallm's protocol. Returns ``(content, reading)``."""
+    reading = read_calls(content, list(tools) if tools else None)
+    if tools and reading.repaired and reading.commands:
+        _log.info(
+            "session %s: repaired tool call (%s)", getattr(agent, "session_id", "?"), reading.shape
+        )
+        tr = getattr(agent, "trace", None)
+        if tr is not None and hasattr(tr, "call_repaired"):
+            tr.call_repaired(reading.shape, reading.commands)
+        content = reading.canonical()
+    return content, reading
+
+
+def malformed_nudge(prompt, reading, tools) -> str:
+    """The one nudge for a reply whose call could not be run: the format, plus what was found."""
+    if not tools:
+        return getattr(prompt, "NO_TOOLS_NUDGE", NO_TOOLS_NUDGE)
+    base = getattr(prompt, "MALFORMED_TOOL_NUDGE", MALFORMED_TOOL_NUDGE)
+    detail = getattr(prompt, "MALFORMED_TOOL_DETAIL", MALFORMED_TOOL_DETAIL)
+    if not detail:
+        return base
+    return f"{detail.format(what=describe(reading))}\n{base}"
+
+
+def needs_malformed_nudge(reading, tools) -> bool:
+    """Call syntax nothing ran: broken markup with tools, or any call when there are none."""
+    return bool(reading.repaired) if tools else reading.has_markup
+
+
+def unreadable_text(prompt) -> str:
+    return getattr(prompt, "UNREADABLE_CALL_TEXT", UNREADABLE_CALL_TEXT)
 
 
 def apply_stack_decision(repo, session_id: str, decision: ControlDecision, registry):
@@ -300,11 +334,7 @@ class TurnRunner:
             view, receipt = self._view()
             self.agent.last_receipt = receipt
             result, step_metrics, turn_metrics = self._complete(view, turn_metrics)
-            content = result.get("content") or ""
-            if tools:
-                # Native <tool_call> markup becomes a ```run block, so it runs and the
-                # transcript keeps teaching the text protocol.
-                content = normalize_tool_calls(content)
+            content, reading = read_step(self.agent, result.get("content") or "", tools)
             results = (
                 self._prepare_and_run_tools(content, tools) if tools else []
             )
@@ -350,24 +380,23 @@ class TurnRunner:
                     tr.rejected(content, nudge=nudge)
                 continue
 
-            if has_tool_call_markup(content) or (not tools and _RUN_FENCE_RE.search(content)):
-                # A tool call nothing could parse (or any call when the turn has no
-                # tools): ask once for a ```run block / a plain answer; after that,
-                # never hand the raw markup to the user.
+            if needs_malformed_nudge(reading, tools):
+                # A tool call nothing could run (or any call when the turn has no tools):
+                # ask once for a ```run block / a plain answer; after that, never hand the
+                # raw markup to the user. The broken reply is not kept as an example.
                 _log.warning(
-                    "session %s: unparseable tool call (%s): %r",
+                    "session %s: unparseable tool call (%s, %s): %r",
                     getattr(self.agent, "session_id", "?"),
+                    reading.shape,
                     "nudging" if not malformed_nudged else "giving up",
                     content[:600],
                 )
                 if not malformed_nudged:
                     malformed_nudged = True
-                    nudge = (
-                        getattr(self.agent.prompt, "MALFORMED_TOOL_NUDGE", MALFORMED_TOOL_NUDGE)
-                        if tools
-                        else getattr(self.agent.prompt, "NO_TOOLS_NUDGE", NO_TOOLS_NUDGE)
+                    nudge = malformed_nudge(self.agent.prompt, reading, tools)
+                    self.agent.messages.append(
+                        assistant(reading.answer or unreadable_text(self.agent.prompt))
                     )
-                    self.agent.messages.append(assistant(content))
                     self.agent.messages.append(user(nudge))
                     steps.append(
                         {
@@ -381,9 +410,11 @@ class TurnRunner:
                     if tr is not None:
                         tr.rejected(content, nudge=nudge)
                     continue
-                content = strip_tool_fences(content) or getattr(
+                content = reading.answer or getattr(
                     self.agent.prompt, "MALFORMED_TOOL_ANSWER", MALFORMED_TOOL_ANSWER
                 )
+            elif reading.has_markup:
+                content = reading.answer or content
 
             steps.append(
                 {

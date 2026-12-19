@@ -33,10 +33,6 @@ _FILE_REF_RE = re.compile(rf"^@({_FILE_NAME})$")
 #   <tool_call>{"name": "NAME", "arguments": {...}}</tool_call>
 # A cut-off reply may lack the closing tag.
 #   <tool_call>NAME --flag value</tool_call>   (a command line; some models close with <tool_call>)
-_TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)(?:</tool_call>|\Z)", re.DOTALL | re.IGNORECASE)
-_TOOL_CALL_BODY_RE = re.compile(
-    r"<tool_call>(.*?)(?=<tool_call>|</tool_call>|\Z)", re.DOTALL | re.IGNORECASE
-)
 _STRAY_TAG_RE = re.compile(r"^</?[\w=.-]+>$")
 _BARE_TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 _XML_FUNCTION_RE = re.compile(
@@ -160,30 +156,22 @@ def split_run_line(line: str) -> list[str]:
 
 
 def parse_run_blocks(text) -> list[list[str]]:
-    """Extract argv lists from ```run fenced blocks (one command per line).
+    """Extract argv lists from ```run blocks (one command per line), closed or not.
 
     With no ```run block, ``<tool_call>`` markup (see :func:`parse_tool_calls`) is read instead.
+    See :func:`sallm.tools.calls.read_calls`.
     """
-    text = text or ""
-    commands: list[list[str]] = []
-    for match in _RUN_BLOCK_RE.finditer(text):
-        body = match.group(1)
-        for line in body.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            argv = split_run_line(line)
-            if argv:
-                commands.append(argv)
-    if not commands:
-        commands = parse_tool_calls(text)
-    return commands
+    from .calls import read_calls
+
+    return read_calls(text).commands
 
 
 def has_tool_call_markup(text) -> bool:
-    """True if *text* holds native tool-call markup (``<tool_call>`` / ``<function=``)."""
-    lowered = (text or "").lower()
-    return "<tool_call>" in lowered or "<function=" in lowered
+    """True if *text* holds tool-call syntax other than a closed ```run block: ``<tool_call>``,
+    ``<function=``, their stray closing tags, or an unclosed ```run fence."""
+    from .calls import read_calls
+
+    return read_calls(text).repaired
 
 
 def _flag_args(key: str, value) -> list[str]:
@@ -261,29 +249,9 @@ def parse_tool_calls(text) -> list[list[str]]:
     write their call into the content when the request offered no tool schemas. Each call maps
     to ``name --key value …``; parameter names are used as flags as written.
     """
-    text = text or ""
-    commands: list[list[str]] = []
-    # Each opener starts a body that ends at the next tag of either kind, so models that
-    # write ``<tool_call>`` as the closing tag too still give one body per call.
-    bodies = [m.group(1) for m in _TOOL_CALL_BODY_RE.finditer(text)]
-    if not bodies and "<function=" in text.lower():
-        bodies = [text]  # a bare <function=…> without the <tool_call> wrapper
-    for body in bodies:
-        stripped = body.strip()
-        if stripped.startswith(("{", "[")):
-            commands.extend(_parse_json_call(stripped))
-            continue
-        found = False
-        for fn in _XML_FUNCTION_RE.finditer(body):
-            found = True
-            params = [
-                (m.group(1).strip(), m.group(2).strip("\n"))
-                for m in _XML_PARAM_RE.finditer(fn.group(2))
-            ]
-            commands.extend(_call_commands(fn.group(1), params))
-        if not found:
-            commands.extend(_bare_command_lines(body))
-    return commands
+    from .calls import read_calls
+
+    return read_calls(text).markup_commands
 
 
 def _bare_command_lines(body: str) -> list[list[str]]:
@@ -305,25 +273,22 @@ def _bare_command_lines(body: str) -> list[list[str]]:
 
 
 def normalize_tool_calls(text) -> str:
-    """Rewrite ``<tool_call>`` markup as one ```run block, so the transcript (and the model,
-    on the next step) sees sallm's own protocol. Text with a ```run block, or nothing
+    """Rewrite any tool-call dialect as prose plus one ```run block, so the transcript (and the
+    model, on the next step) sees sallm's own protocol. A clean ```run block, or nothing
     parseable, is returned unchanged."""
-    text = text or ""
-    if _RUN_BLOCK_RE.search(text) or not has_tool_call_markup(text):
-        return text
-    commands = parse_tool_calls(text)
-    if not commands:
-        return text
-    prose = strip_tool_call_markup(text)
-    block = "```run\n" + "\n".join(shlex.join(argv) for argv in commands) + "\n```"
-    return f"{prose}\n\n{block}" if prose else block
+    from .calls import read_calls
+
+    reading = read_calls(text)
+    if not reading.repaired or not reading.commands:
+        return text or ""
+    return reading.canonical()
 
 
 def strip_tool_call_markup(text) -> str:
-    """*text* without ``<tool_call>`` blocks (or a bare ``<function=…>`` call)."""
-    text = _TOOL_CALL_RE.sub("", text or "")
-    text = _XML_FUNCTION_RE.sub("", text)
-    return text.strip()
+    """*text* without tool calls of any dialect (``<tool_call>``, ``<function=…>``, ```run)."""
+    from .calls import read_calls
+
+    return read_calls(text).prose
 
 
 def parse_file_blocks(text) -> dict[str, str]:
@@ -506,11 +471,15 @@ def _run_one_command(
     name = argv[0]
     tool = registry.get(name)
     if tool is None:
+        import difflib
+
         available = ", ".join(registry) or "(none)"
+        close = difflib.get_close_matches(name, list(registry), n=3, cutoff=0.5)
+        hint = f" Did you mean: {', '.join(close)}?" if close else ""
         return ToolResult(
             name=name,
             command=argv,
-            error=f"Error: unknown tool '{name}'. Available: {available}",
+            error=f"Error: unknown tool '{name}'.{hint} Available: {available}",
             returncode=-1,
         )
     return run_tool(tool, argv[1:], timeout=tool.timeout or timeout, command=argv)

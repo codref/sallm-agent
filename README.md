@@ -67,6 +67,8 @@ Resume by reusing `state_path` + `session_id`.
 
 **Preload memory (meaning-first):** `agent.remember(text, source="…")` runs an ingest LLM prompt, stores English facts for retrieval, and does **not** fill the recent-history window. Use for shell-history blocks and other raw dumps that should answer ordinary-English questions later. See [docs/agent-instructions.md](docs/agent-instructions.md).
 
+**Tool-call dialects:** models trained on native function calling often mix their own call format into a ```run block (Qwen's `<tool_call><function=…>` XML, Hermes JSON, command lines in `<tool_call>` tags, or a ```run block closed with `</function></tool_call>`). `sallm.tools.calls.read_calls(text, tool_names)` reads all of them in one pass: it returns the commands, the prose, the shapes it repaired and any unknown tool names. The turn loop runs repaired calls in canonical ```run form and records them that way. A reply whose call cannot be read gets one nudge naming what was found, and the broken text is never kept as an example. Past assistant turns are cleaned the same way when the prompt is built, so an old broken call in the history does not teach the model to repeat it. Each repair emits a `call_repaired` trace event.
+
 **Usage hook:** `sallm.llm.set_usage_hook(fn)` calls `fn(event)` once for every LLM call, in the calling thread. The event holds `model`, `api_base`, `usage` (prompt, completion, total and reasoning tokens), `elapsed_ms`, `finish_reason`, `ok` and `error` (the exception class name). It also fires when a call raises. Exceptions raised inside the hook are logged and swallowed. Use it to keep a token ledger. Each step's `tool_calls` entry also carries `elapsed_ms`, the wall time of that tool's subprocess.
 
 ### VectorStore contract

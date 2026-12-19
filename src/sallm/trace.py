@@ -490,6 +490,14 @@ class Tracer:
             name="step_limit",
         )
 
+    def call_repaired(self, shape, commands):
+        """A tool call in another dialect (or a broken ```run block) was read and rewritten as a
+        ```run block before running."""
+        attrs = {"call.shape": shape or "", "call.commands": len(commands or [])}
+        if self.debug:
+            attrs["call.argv"] = self._t("\n".join(" ".join(c) for c in commands or []))
+        self._event("call_repaired", attrs, parent_id=self.turn_span_id, name="call_repaired")
+
     def rejected(self, raw, nudge=None):
         attrs = {"rejected.raw.chars": len(raw or "")}
         if self.debug:
