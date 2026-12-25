@@ -35,14 +35,14 @@ Ship empty defaults in `src/sallm/profiles/gemma4-e4b-v1.json`. Non-empty instru
 # 2. Score the current profile instruction (per-case)
 uv run sallm optimize \
   --dataset examples/small_chat/opt_cases.jsonl \
-  --profile examples/small_chat/profile.json \
+  --profile examples/small_chat/profile-gemma4-e2b.json \
   --task converse \
   --evaluate-only
 
 # 3b. Or search generation budgets only (temperature / max tokens / think)
 uv run sallm optimize \
   --dataset examples/small_chat/opt_cases.jsonl \
-  --profile examples/small_chat/profile.json \
+  --profile examples/small_chat/profile-gemma4-e2b.json \
   --task converse \
   --budgets-only \
   --out examples/small_chat/profile.budgets.json
@@ -51,7 +51,7 @@ uv run sallm optimize \
 #    Use a stronger --teacher than the 0.8B student so ```run examples survive
 uv run sallm optimize \
   --dataset examples/small_chat/opt_cases.jsonl \
-  --profile examples/small_chat/profile.json \
+  --profile examples/small_chat/profile-gemma4-e2b.json \
   --task converse \
   --teacher ollama_chat/gemma4:e4b-it-qat \
   --out examples/small_chat/profile.opt.json \
@@ -61,7 +61,7 @@ uv run sallm optimize \
 # Optional: instruction search then budget search
 uv run sallm optimize \
   --dataset examples/small_chat/opt_cases.jsonl \
-  --profile examples/small_chat/profile.json \
+  --profile examples/small_chat/profile-gemma4-e2b.json \
   --task converse \
   --teacher ollama_chat/gemma4:e4b-it-qat \
   --search-budgets \
@@ -246,6 +246,8 @@ Defaults for Gemma 4:
 | `extract_max_tokens` | 384 | Max generation for fact extraction |
 | `max_output_tokens` | 1024 | Main answer/tool-step generation ceiling |
 | `think` | `None` | Ollama thinking: `false` / `true` / `"low"` / `"medium"` / `"high"` / `"max"`. Thinking and the reply share `max_output_tokens`. |
+| `json_schema` | `None` | Send a JSON schema with fact extraction: `None` = for Ollama models, `true` / `false` = always / never. A server that refuses it is asked again without |
+| `chars_per_token` | 4.0 | Starting value for token estimates, until the server has reported real counts |
 | `think_hint` | `None` | Extra system text injected only when thinking is on |
 | `temperature` | `None` | Sampling; omit to use the provider default |
 

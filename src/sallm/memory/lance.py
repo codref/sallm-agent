@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 from pathlib import Path
 
 from .types import VectorHit, VectorQuery, VectorRecord
+
+logger = logging.getLogger(__name__)
 
 TABLE_NAME = "chunks"
 
@@ -25,6 +29,15 @@ def _load_metadata(value) -> dict:
     if isinstance(value, dict):
         return dict(value)
     return {}
+
+
+def _cosine(a, b) -> float | None:
+    if a is None or b is None or len(a) != len(b):
+        return None
+    norm = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
+    if not norm:
+        return None
+    return float(sum(x * y for x, y in zip(a, b)) / norm)
 
 
 class LanceVectorStore:
@@ -82,7 +95,7 @@ class LanceVectorStore:
                 try:
                     table.create_fts_index("text")
                 except Exception:
-                    pass
+                    logger.warning("no full-text index: hybrid search is dense only", exc_info=True)
         self._fts_ready = True
 
     def upsert(self, records: list[VectorRecord]) -> None:
@@ -113,13 +126,13 @@ class LanceVectorStore:
             self._fts_ready = False
             return
         # Idempotent: delete existing ids then add (Lance has no native upsert).
-        ids = [r["id"] for r in rows]
+        ids = [str(r["id"]) for r in rows]
         # Escape single quotes for Lance SQL filter.
         quoted = ", ".join("'" + i.replace("'", "''") + "'" for i in ids)
         try:
             table.delete(f"id IN ({quoted})")
         except Exception:
-            pass
+            logger.warning("could not delete old rows before adding them again", exc_info=True)
         table.add(rows)
         # New rows invalidate a prior FTS index; rebuild lazily on next hybrid search.
         self._fts_ready = False
@@ -173,9 +186,10 @@ class LanceVectorStore:
 
                     search = search.rerank(RRFReranker())
                 except Exception:
-                    pass
+                    logger.warning("RRF reranking unavailable", exc_info=True)
             except Exception:
                 # Fall back to dense if hybrid/FTS is unavailable.
+                logger.warning("hybrid search failed; using dense search", exc_info=True)
                 search = table.search(query.vector).limit(limit)
         else:
             search = table.search(query.vector).limit(limit)
@@ -199,11 +213,20 @@ class LanceVectorStore:
                     session_id=row.get("session_id") or "",
                     source_id=row.get("source_id") or None,
                     metadata=_load_metadata(row.get("metadata")),
+                    similarity=_cosine(query.vector, row.get("vector")),
                 )
             )
             if len(hits) >= query.k:
                 break
         return hits
+
+    def delete(self, ids: list[str]) -> None:
+        """Remove single rows. Lance keeps older versions of its files, so this is no wipe."""
+        table = self._table()
+        if table is None or not ids:
+            return
+        quoted = ", ".join("'" + i.replace("'", "''") + "'" for i in ids)
+        table.delete(f"id IN ({quoted})")
 
     def delete_session(self, session_id: str) -> None:
         table = self._table()
@@ -214,6 +237,7 @@ class LanceVectorStore:
             table.delete(f"session_id = '{safe}'")
         except Exception:
             # Rebuild without that session if delete filter fails.
+            logger.warning("delete by session failed; rewriting the table", exc_info=True)
             rows = table.to_pandas().to_dict(orient="records")
             keep = [r for r in rows if r.get("session_id") != session_id]
             db = self._connect()

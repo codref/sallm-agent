@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from sallm.llm import complete
 from sallm.messages import user
-from sallm.models import ModelProfile
+from sallm.models import ModelProfile, json_kwargs
 
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 
@@ -135,7 +135,10 @@ Rules:
   repos, images, paths, timestamps, tools used, brief usage patterns).
 - Prefer ordinary English over raw command lines
   (e.g. "User ran docker login then ssh to 203.0.113.10").
-- Do NOT emit one fact per history line; densify related commands.
+- Logs and command history: do NOT emit one fact per line; densify related commands.
+- Notes, messages and documents: a separate fact for each person, date, number, place and
+  decision someone may ask about later. Do not merge them into a summary such as "the notes
+  mention". Skip general knowledge.
 - Every fact MUST set source_message_ids to the ingest message id shown in
   brackets at the start of the transcript (e.g. [42] → use [42]).
   Never use shell-history line numbers as message ids.
@@ -143,10 +146,42 @@ Rules:
 """
 
 
+FACTS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "facts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    # Not limited to the valid ids: a fact that cites none of them is dropped,
+                    # and forcing an id would hide that.
+                    "source_message_ids": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["text", "source_message_ids"],
+            },
+        }
+    },
+    "required": ["facts"],
+}
+
+
 class Controller:
     def __init__(self, profile: ModelProfile, *, instruction: str | None = None):
         self.profile = profile
         self.instruction = instruction or CONTROL_INSTRUCTION
+
+    @staticmethod
+    def fallback(*, user_text: str, goal: str, active_skill: str) -> ControlDecision:
+        """The decision when the model gave none: keep the skill, search with the user's words."""
+        return ControlDecision(
+            goal=goal or user_text.strip()[:200],
+            action="keep",
+            skill=active_skill,
+            retrieval_query=user_text.strip()[:200],
+            fallback=True,
+        )
 
     def decide(
         self,
@@ -174,6 +209,9 @@ class Controller:
             model=self.profile.model,
             messages=[user(prompt)],
             api_base=self.profile.api_base,
+            # No reply schema here: small models get this short object right without one, and
+            # llama.cpp lets Gemma 4 think under a schema even when told not to, which used up
+            # the budget in a quarter of the calls.
             **self.profile.complete_kwargs(
                 max_tokens=self.profile.control_max_tokens, json_mode=True
             ),
@@ -182,13 +220,7 @@ class Controller:
         allowed = {"keep", "push", "pop", "replace"}
         if not data:
             return (
-                ControlDecision(
-                    goal=goal or user_text.strip()[:200],
-                    action="keep",
-                    skill=active_skill,
-                    retrieval_query=user_text.strip()[:200],
-                    fallback=True,
-                ),
+                self.fallback(user_text=user_text, goal=goal, active_skill=active_skill),
                 result,
             )
         action = str(data.get("action") or "keep").strip().lower()
@@ -207,6 +239,10 @@ class Controller:
             ),
             result,
         )
+
+
+class UnreadableReply(ValueError):
+    """The model answered, but not with the JSON it was asked for."""
 
 
 class MemoryExtractor:
@@ -231,15 +267,16 @@ class MemoryExtractor:
             model=self.profile.model,
             messages=[user(prompt)],
             api_base=self.profile.api_base,
-            **self.profile.complete_kwargs(
+            **json_kwargs(
+                self.profile,
                 max_tokens=int(max_tokens or self.profile.extract_max_tokens),
-                json_mode=True,
+                schema=FACTS_SCHEMA,
             ),
         )
         data = _parse_json(result.get("content") or "")
         facts: list[ExtractedFact] = []
-        if not data:
-            return facts, result
+        if data is None:
+            raise UnreadableReply("the model's reply was not readable JSON")
         # remember(): sole ingest id — remap wrong history-line citations.
         sole_id = (
             next(iter(valid_message_ids))
@@ -271,5 +308,38 @@ class MemoryExtractor:
                 ids = [sole_id]
             if not ids:
                 continue  # reject ungrounded facts
-            facts.append(ExtractedFact(text=text, source_message_ids=ids))
+            facts.append(
+                ExtractedFact(text=text, source_message_ids=ids)
+            )
         return facts, result
+
+
+class CorrectionChecker:
+    """Finds the stored fact that a new fact makes untrue.
+
+    This is a call of its own: small models that had to name the outdated fact in the
+    extraction reply often broke its JSON, and the new fact was lost.
+    """
+
+    def __init__(self, profile: ModelProfile):
+        self.profile = profile
+
+    def outdated(self, new_fact: str, stored: list[str]) -> tuple[int | None, dict]:
+        """``(index in stored or None, LLM result)``."""
+        listing = "\n".join(f"{n}. {text}" for n, text in enumerate(stored, 1))
+        prompt = (
+            f"Stored facts:\n{listing}\n\nNew fact: {new_fact}\n\n"
+            "Which stored fact is no longer true because of the new fact? Reply with its "
+            "number only, or 0 if all of them can still be true."
+        )
+        kwargs = self.profile.complete_kwargs(max_tokens=8)
+        kwargs["think"] = False
+        result = complete(
+            model=self.profile.model,
+            messages=[user(prompt)],
+            api_base=self.profile.api_base,
+            **kwargs,
+        )
+        match = re.search(r"\d+", result.get("content") or "")
+        number = int(match.group()) if match else 0
+        return (number - 1 if 1 <= number <= len(stored) else None), result

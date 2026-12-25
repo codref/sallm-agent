@@ -116,10 +116,11 @@ def register(app: typer.Typer):
         from sallm.control import (
             CONTROL_INSTRUCTION,
             EXTRACT_INSTRUCTION,
+            FACTS_SCHEMA,
             INGEST_INSTRUCTION,
             _parse_json,
         )
-        from sallm.models import resolve_model_profile
+        from sallm.models import json_kwargs, resolve_model_profile
         from sallm.optimization import (
             iterate_on_failures,
             load_jsonl,
@@ -159,7 +160,6 @@ def register(app: typer.Typer):
             raise typer.BadParameter(f"profile not found: {profile_path}")
         compiled = CompiledProfile.load(profile_path)
         base_model_profile = resolve_model_profile(compiled.target_model or None)
-        model_profile = compiled.apply_budgets(base_model_profile)
         student_model = (model or compiled.target_model or "").strip()
         if not student_model:
             raise typer.BadParameter("set --model or profile.target_model")
@@ -216,12 +216,13 @@ def register(app: typer.Typer):
                 metadata={},
             )
             mp = overlay.apply_budgets(base_model_profile)
-            if json_mode:
-                max_tokens = (
-                    mp.extract_max_tokens
-                    if profile_task in ("extractor", "ingest")
-                    else mp.control_max_tokens
+            if profile_task in ("extractor", "ingest"):
+                # The same call as MemoryExtractor.extract(), schema included.
+                return json_kwargs(
+                    mp, max_tokens=mp.extract_max_tokens, schema=FACTS_SCHEMA
                 )
+            if json_mode:
+                max_tokens = mp.control_max_tokens
             else:
                 max_tokens = mp.max_output_tokens
             return mp.complete_kwargs(max_tokens=max_tokens, json_mode=json_mode)
@@ -229,15 +230,21 @@ def register(app: typer.Typer):
         def make_predict_fn(budgets: dict):
             complete_kw = complete_kw_for(budgets)
 
-            def predict_fn(case, instruction, demos_text):
-                if profile_task == "caption":
-                    messages = caption_messages(case, instruction)
-                    result = complete(
+            def ask(messages) -> dict:
+                try:
+                    return complete(
                         model=student_model,
                         messages=messages,
                         api_base=api_base,
                         **complete_kw,
                     )
+                except ThinkingTruncated:  # no reply: the case fails, the search goes on
+                    return {"content": "", "usage": {}, "elapsed_ms": 0}
+
+            def predict_fn(case, instruction, demos_text):
+                if profile_task == "caption":
+                    messages = caption_messages(case, instruction)
+                    result = ask(messages)
                     return result.get("content") or "", {
                         "total_tokens": (result.get("usage") or {}).get(
                             "total_tokens", 0
@@ -252,15 +259,7 @@ def register(app: typer.Typer):
                         tools_text=tools_text,
                         demos=demos_text,
                     )
-                    try:
-                        result = complete(
-                            model=student_model,
-                            messages=messages,
-                            api_base=api_base,
-                            **complete_kw,
-                        )
-                    except ThinkingTruncated:
-                        result = {"content": "", "usage": {}, "elapsed_ms": 0}
+                    result = ask(messages)
                     content = result.get("content") or ""
                     got = materialize_got(content, registry, case.expected)
                     return got, {
@@ -278,12 +277,7 @@ def register(app: typer.Typer):
                     if demos_text:
                         prompt += "\nExamples:\n" + demos_text
                     prompt += "\nInput:\n" + str(case.input)
-                result = complete(
-                    model=student_model,
-                    messages=[{"role": "user", "content": prompt}],
-                    api_base=api_base,
-                    **complete_kw,
-                )
+                result = ask([{"role": "user", "content": prompt}])
                 content = result.get("content") or ""
                 if json_mode:
                     parsed = _parse_json(content)

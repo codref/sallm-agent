@@ -21,11 +21,58 @@ from .messages import user
 SUMMARY_PREFIX = "[Context summary of earlier conversation]\n"
 
 
-def estimate_tokens(text: str) -> int:
-    """Rough token estimate (~4 chars/token). Good enough for budgets."""
+#: Characters per token assumed until the server has reported real counts.
+CHARS_PER_TOKEN = 4.0
+
+
+def estimate_tokens(text: str, chars_per_token: float = CHARS_PER_TOKEN) -> int:
+    """Rough token estimate from the length of ``text``."""
     if not text:
         return 0
-    return max(1, len(text) // 4)
+    return max(1, int(len(text) / chars_per_token))
+
+
+class TokenRatio:
+    """Characters per token of one conversation, learned from the counts a server reports.
+
+    English prose has about four characters per token; code, logs and numbers have two or
+    three, so a budget counted with four overflows the model's window. The value only moves
+    on a clear difference, because every move shifts where the history starts and costs the
+    server its prompt cache. It never exceeds the starting value: counting too many tokens is
+    safe, and some servers report only the tokens they had not cached.
+    """
+
+    #: Tokens a chat template adds around each message.
+    MESSAGE_TOKENS = 4
+    #: Smaller prompts say little about the ratio.
+    MIN_TOKENS = 300
+    LOWEST = 1.5
+    TOLERANCE = 0.08
+
+    def __init__(self, start: float = CHARS_PER_TOKEN):
+        self.start = float(start)
+        self.value = self.start
+        self._measured: float | None = None
+
+    def observe(self, messages: list[dict], prompt_tokens: int) -> None:
+        """Compare a sent prompt with its reported size. Takes effect at once if the text was
+        denser than assumed, otherwise at the next :meth:`settle`."""
+        contents = [m.get("content") or "" for m in messages]
+        if not all(isinstance(c, str) for c in contents):
+            return  # images
+        tokens = int(prompt_tokens or 0) - self.MESSAGE_TOKENS * len(contents)
+        if tokens < self.MIN_TOKENS:
+            return
+        measured = sum(len(c) for c in contents) / tokens
+        self._measured = min(self.start, max(self.LOWEST, round(measured, 1)))
+        if self._measured < self.value * (1 - self.TOLERANCE):
+            self.value = self._measured
+
+    def settle(self) -> float:
+        """The value for a new turn: goes back up when the text got lighter again."""
+        if self._measured is not None and self._measured > self.value * (1 + self.TOLERANCE):
+            self.value = self._measured
+        return self.value
 
 
 def _split_system(messages: list[dict]):
@@ -90,8 +137,8 @@ class SummarizeOverflow:
         self.threshold = threshold
         self.keep_last = keep_last
         self.summarize_fn = summarize_fn
-        self._cache_key = None
-        self._cache_summary = None
+        self._cache_key: str | None = None
+        self._cache_summary: str | None = None
 
     def on_clear(self):
         self._cache_key = None

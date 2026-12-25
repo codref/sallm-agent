@@ -40,6 +40,10 @@ def print_help():
             "[bold]/state[/]  session id, goal, paths\n"
             "[bold]/stack[/]  skill stack\n"
             "[bold]/memory[/]  stored chunk counts\n"
+            "[bold]/facts[/]  what is remembered, with ids\n"
+            "[bold]/correct ID TEXT[/]  replace a remembered fact\n"
+            "[bold]/forget ID[/]  remove a remembered fact "
+            "([bold]/forget ID all[/]: also the messages it came from)\n"
             "[bold]/context[/]  last ContextReceipt\n"
             "[bold]/quit[/]  exit",
             title="commands",
@@ -96,6 +100,41 @@ def print_memory(agent):
     )
 
 
+def print_facts(agent):
+    if agent.repo is None:
+        console.print("[dim]no durable memory (pass --state-path)[/]")
+        return
+    facts = agent.memories()
+    if not facts:
+        console.print("[dim]nothing remembered yet[/]")
+    for m in facts:
+        shared = f" [dim](shared, from {escape(m.session)})[/]" if m.shared else ""
+        console.print(f"[cyan]{m.id}[/]  {escape(m.text)}{shared}", highlight=False)
+
+
+def edit_facts(agent, cmd: str, arg: str | None):
+    """``/correct ID TEXT`` and ``/forget ID [all]``."""
+    number, _, rest = (arg or "").strip().partition(" ")
+    rest = rest.strip()
+    if not number.isdigit() or (cmd == "/correct") != bool(rest and rest != "all"):
+        console.print("[red]usage:[/] /correct ID TEXT  or  /forget ID \\[all]  (ids: /facts)")
+        return
+    try:
+        if cmd == "/correct":
+            memory = agent.correct_memory(int(number), rest)
+            console.print(f"[dim]now {memory.id}: {escape(memory.text)}[/]")
+            return
+        out = agent.forget_memory(int(number), erase_messages=rest == "all")
+    except (KeyError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]error:[/] {escape(str(exc.args[0] if exc.args else exc))}")
+        return
+    note = "; the messages it came from are still in the history" if out["still_in_messages"] else ""
+    console.print(
+        f"[dim]removed {out['facts']} facts, {out['passages']} passages, "
+        f"{out['messages']} messages{note}[/]"
+    )
+
+
 def print_context_receipt(agent):
     receipt = agent.last_receipt
     if receipt is None:
@@ -105,6 +144,8 @@ def print_context_receipt(agent):
     lines = [
         f"profile: {d['profile']} ({d['profile_version']})",
         f"budget: {d['budget']}  used≈{d['total_tokens']}  "
+        f"server counted={d['prompt_tokens'] or 'unknown'}  "
+        f"chars/token={d['chars_per_token']:g}  "
         f"omitted_msgs={d['omitted_messages']}",
     ]
     for s in d.get("sections") or []:

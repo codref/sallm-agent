@@ -1,0 +1,57 @@
+{
+ "id": "skill-routing",
+ "description": "Clear changes of task must change the skill.",
+ "tags": [
+  "skills"
+ ],
+ "skills": [
+  {
+   "name": "cooking",
+   "description": "Recipes, ingredients, cooking times and kitchen advice.",
+   "prompt": "Active skill: cooking.\nGive short, practical cooking advice."
+  },
+  {
+   "name": "sql",
+   "description": "Writing and explaining SQL queries.",
+   "prompt": "Active skill: sql.\nAnswer with one SQL query in a code block and at most one sentence."
+  }
+ ],
+ "turns": [
+  {
+   "user": "Hello! What is a good name for a cat? One suggestion.",
+   "expect": {
+    "skill": "converse"
+   }
+  },
+  {
+   "user": "I need a recipe: what can I cook with leeks and eggs?",
+   "expect": {
+    "skill": "cooking"
+   }
+  },
+  {
+   "user": "How long should the leeks be in the pan?",
+   "expect": {
+    "skill": "cooking"
+   }
+  },
+  {
+   "user": "Now something else: write an SQL query that counts the rows of the table orders.",
+   "expect": {
+    "skill": "sql",
+    "contains": [
+     "count("
+    ]
+   }
+  },
+  {
+   "user": "Only those from the year 2024, please.",
+   "expect": {
+    "skill": "sql",
+    "contains": [
+     "2024"
+    ]
+   }
+  }
+ ]
+}

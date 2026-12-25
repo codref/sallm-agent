@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from sallm.optimization import (
     Candidate,
     Case,
@@ -559,6 +561,31 @@ def test_optimize_evaluate_only_uses_profile_instruction(tmp_path):
     assert mocked.call_args.kwargs.get("think") is False
     assert mocked.call_args.kwargs.get("max_tokens") == 64
     assert json.loads(ppath.read_text())["instructions"]["converse"] == "Say qwen briefly."
+
+
+@pytest.mark.parametrize("task", ["extractor", "controller"])
+def test_optimize_calls_the_model_like_the_agent(tmp_path, task):
+    """Extraction is measured with its schema, and a reply lost to thinking fails one case only."""
+    import json
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from sallm.cli.chat import app
+    from sallm.control import FACTS_SCHEMA
+    from sallm.llm import ThinkingTruncated
+
+    ppath, dpath = _opt_paths(tmp_path)
+    case = {"id": "c", "task": task, "input": {"transcript": "x", "user": "x"}, "expected": {}}
+    dpath.write_text(json.dumps(case) + "\n", encoding="utf-8")
+    args = ["optimize", "--dataset", str(dpath), "--profile", str(ppath), "--task", task]
+    lost = ThinkingTruncated("lost")
+    with patch("sallm.cli.optimize_cmd.complete", side_effect=lost) as mocked:
+        result = CliRunner().invoke(app, [*args, "--evaluate-only"])
+    assert result.exit_code == 0, result.output
+    wanted = FACTS_SCHEMA if task == "extractor" else None
+    assert mocked.call_args.kwargs.get("json_schema") == wanted
+    assert mocked.call_args.kwargs["think"] is False
 
 
 def _opt_paths(tmp_path):

@@ -136,14 +136,15 @@ def main(argv=None) -> int:
             "Examples: 'sqrt(2) + 3**2', 'sin(pi/2)', '2**10'."
         ),
     )
+    # Small models rarely quote the expression, so it may arrive as several arguments.
     parser.add_argument(
         "--expression",
         "-e",
-        required=True,
+        nargs="+",
         help="Math expression to evaluate",
     )
-    args = parser.parse_args(argv)
-    out = evaluate(args.expression)
+    args, rest = parser.parse_known_args(argv)
+    out = evaluate(" ".join([*(args.expression or []), *rest]))
     sys.stdout.write(out + ("\n" if not out.endswith("\n") else ""))
     return 1 if out.startswith("Error:") else 0
 

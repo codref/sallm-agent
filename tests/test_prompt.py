@@ -124,7 +124,7 @@ def test_agent_uses_prompt_and_sets_last_prompt():
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         "elapsed_ms": 1.0,
     }
-    with patch("sallm.legacy_ask.complete", return_value=fake) as mocked:
+    with patch("sallm.turn.complete", return_value=fake) as mocked:
         agent = Agent(tools={}, system="Extra.")
         assert isinstance(agent.prompt, PromptDirect)
         assert "Extra." in agent.prompt.system()
@@ -173,7 +173,7 @@ def test_multi_step_tool_followup_asks_to_finish_the_rest():
         "elapsed_ms": 1.0,
     }
     final = {**run, "content": "The result is 21. Lab code ORANGE-19."}
-    with patch("sallm.legacy_ask.complete", side_effect=[run, final]):
+    with patch("sallm.turn.complete", side_effect=[run, final]):
         agent = Agent(tools=builtin_tools(("calc",)))
         agent.ask("What is 3 times 7? Use calc. Then remind me of my lab code.")
     blob = "\n".join(m.get("content") or "" for m in agent.messages)

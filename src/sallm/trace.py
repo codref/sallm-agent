@@ -9,12 +9,16 @@ one root `ask` span closed at turn end (children nest under it).
 
 from __future__ import annotations
 
+import atexit
 import json
+import queue
 import secrets
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from importlib import metadata
 from pathlib import Path
 
 DEFAULT_TRUNCATE = 512
@@ -87,21 +91,96 @@ def _otlp_attributes(attrs):
     return [{"key": k, "value": _attr_value(v)} for k, v in (attrs or {}).items()]
 
 
-def otlp_http_sink(endpoint, service_name="sallm"):
-    """POST each event as one OTLP/HTTP JSON span. Failures are swallowed."""
-    endpoint = endpoint.rstrip("/")
-    if not endpoint.endswith("/v1/traces"):
-        endpoint = endpoint + "/v1/traces"
-    warned = {"done": False}
+def _package_version() -> str:
+    try:
+        return metadata.version("sallm-agent")
+    except metadata.PackageNotFoundError:
+        return "unknown"
 
-    def emit(event):
+
+# OTLP span status codes.
+_STATUS_OK = 1
+_STATUS_ERROR = 2
+
+# Spans waiting to be sent; more than this are dropped rather than slowing the agent.
+OTLP_QUEUE_SIZE = 2048
+# Longest wait for unsent spans when the process ends.
+OTLP_EXIT_WAIT = 5.0
+
+
+class OtlpHttpSink:
+    """Callable sink: each event becomes one OTLP/HTTP JSON span, sent from its own thread.
+
+    Emitting only queues the event, so a slow or missing collector never delays a turn.
+    Failures are reported once on stderr. ``flush()`` waits for what is queued.
+    """
+
+    def __init__(self, endpoint: str, service_name: str = "sallm", *, timeout: float = 2.0):
+        endpoint = endpoint.rstrip("/")
+        if not endpoint.endswith("/v1/traces"):
+            endpoint = endpoint + "/v1/traces"
+        self.endpoint = endpoint
+        self.service_name = service_name
+        self.timeout = timeout
+        self._version = _package_version()
+        self._queue: queue.Queue = queue.Queue(maxsize=OTLP_QUEUE_SIZE)
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._warned = False
+
+    def __call__(self, event: dict) -> None:
         if event.get("otlp") is False:
             return
+        # Tempo rejects null/empty traceId and empty parentSpanId.
+        if not event.get("trace_id") or not event.get("span_id"):
+            self._warn("otlp emit skipped: missing traceId/spanId")
+            return
+        self._start()
+        try:
+            self._queue.put_nowait(self._body(event))
+        except queue.Full:
+            self._warn("otlp queue is full: spans are being dropped")
+
+    def flush(self, timeout: float = OTLP_EXIT_WAIT) -> bool:
+        """Wait until everything queued was sent (or failed). False when time ran out."""
+        deadline = time.monotonic() + timeout
+        while self._queue.unfinished_tasks:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def _start(self) -> None:
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                if self._thread is None:
+                    atexit.register(self.flush)
+                self._thread = threading.Thread(
+                    target=self._run, name="sallm-otlp", daemon=True
+                )
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            body = self._queue.get()
+            try:
+                self._send(body)
+            except Exception as exc:  # noqa: BLE001 - tracing never breaks the host
+                self._warn(f"otlp emit failed: {exc}")
+            finally:
+                self._queue.task_done()
+
+    def _warn(self, message: str) -> None:
+        if not self._warned:
+            self._warned = True
+            print(f"[sallm trace] {message}", file=sys.stderr)
+
+    def _body(self, event: dict) -> bytes:
         start_ns = event.get("start_ns") or event.get("ts_ns") or _now_ns()
         end_ns = event.get("end_ns") or start_ns
         attrs = dict(event.get("attrs") or {})
         resource_attrs = [
-            {"key": "service.name", "value": {"stringValue": service_name}},
+            {"key": "service.name", "value": {"stringValue": self.service_name}},
         ]
         # Mirror session onto the resource so Tempo/Grafana tag search finds it.
         sid = attrs.get("session.id")
@@ -109,74 +188,53 @@ def otlp_http_sink(endpoint, service_name="sallm"):
             resource_attrs.append(
                 {"key": "session.id", "value": {"stringValue": str(sid)}}
             )
+        error = event.get("status") == "error"
+        span = {
+            "traceId": event["trace_id"],
+            "spanId": event["span_id"],
+            "name": event.get("name") or event.get("kind") or "event",
+            "kind": 1,  # INTERNAL
+            "startTimeUnixNano": str(start_ns),
+            "endTimeUnixNano": str(end_ns),
+            "attributes": _otlp_attributes(attrs),
+            "status": {"code": _STATUS_ERROR if error else _STATUS_OK},
+        }
+        parent = event.get("parent_id") or ""
+        if parent:
+            span["parentSpanId"] = parent
         body = {
             "resourceSpans": [
                 {
                     "resource": {"attributes": resource_attrs},
                     "scopeSpans": [
                         {
-                            "scope": {"name": "sallm", "version": "0.1.0"},
-                            "spans": [
-                                {
-                                    "traceId": event["trace_id"],
-                                    "spanId": event["span_id"],
-                                    "name": event.get("name")
-                                    or event.get("kind")
-                                    or "event",
-                                    "kind": 1,  # INTERNAL
-                                    "startTimeUnixNano": str(start_ns),
-                                    "endTimeUnixNano": str(end_ns),
-                                    "attributes": _otlp_attributes(attrs),
-                                    "status": {"code": 1},  # OK
-                                }
-                            ],
+                            "scope": {"name": "sallm", "version": self._version},
+                            "spans": [span],
                         }
                     ],
                 }
             ]
         }
-        # Tempo rejects null/empty traceId and empty parentSpanId.
-        if not event.get("trace_id") or not event.get("span_id"):
-            if not warned["done"]:
-                print(
-                    "[sallm trace] otlp emit skipped: missing traceId/spanId",
-                    file=sys.stderr,
-                )
-                warned["done"] = True
-            return
-        parent = event.get("parent_id") or ""
-        if parent:
-            body["resourceSpans"][0]["scopeSpans"][0]["spans"][0][
-                "parentSpanId"
-            ] = parent
-        data = json.dumps(body).encode("utf-8")
+        return json.dumps(body).encode("utf-8")
+
+    def _send(self, body: bytes) -> None:
         req = urllib.request.Request(
-            endpoint,
-            data=data,
+            self.endpoint,
+            data=body,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=2) as resp:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp.read()
         except urllib.error.HTTPError as exc:
-            if not warned["done"]:
-                detail = ""
-                try:
-                    detail = (exc.read() or b"")[:200].decode("utf-8", "replace")
-                except Exception:
-                    pass
-                msg = f"{exc}"
-                if detail:
-                    msg = f"{msg} — {detail}"
-                print(f"[sallm trace] otlp emit failed: {msg}", file=sys.stderr)
-                warned["done"] = True
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if not warned["done"]:
-                print(f"[sallm trace] otlp emit failed: {exc}", file=sys.stderr)
-                warned["done"] = True
+            detail = (exc.read() or b"")[:200].decode("utf-8", "replace")
+            self._warn(f"otlp emit failed: {exc}" + (f" — {detail}" if detail else ""))
 
-    return emit
+
+def otlp_http_sink(endpoint, service_name="sallm") -> OtlpHttpSink:
+    """Sink that POSTs each event as one OTLP/HTTP JSON span, in the background."""
+    return OtlpHttpSink(endpoint, service_name)
 
 
 class Tracer:
@@ -237,6 +295,7 @@ class Tracer:
         end_ns=None,
         name=None,
         otlp=True,
+        error=False,
     ):
         now = _now_ns()
         start_ns = start_ns if start_ns is not None else now
@@ -253,6 +312,7 @@ class Tracer:
             "kind": kind,
             "name": name or kind,
             "attrs": merged,
+            "status": "error" if error else "ok",
             "otlp": otlp,
         }
         self.emit(event)
@@ -458,6 +518,7 @@ class Tracer:
             name=span_name,
             start_ns=start_ns,
             end_ns=end_ns,
+            error=bool(returncode),
         )
         if self.metrics is not None:
             self.metrics.observe_tool(
@@ -497,6 +558,17 @@ class Tracer:
         if self.debug:
             attrs["call.argv"] = self._t("\n".join(" ".join(c) for c in commands or []))
         self._event("call_repaired", attrs, parent_id=self.turn_span_id, name="call_repaired")
+
+    def warning(self, stage, detail=""):
+        """Something failed without stopping the turn (retrieval, indexing ...)."""
+        self._ensure_trace_id()
+        self._event(
+            "warning",
+            {"sallm.warning.stage": stage or "", "sallm.warning.detail": self._t(detail)},
+            parent_id=self.turn_span_id,
+            name=f"warning {stage}".strip(),
+            error=True,
+        )
 
     def rejected(self, raw, nudge=None):
         attrs = {"rejected.raw.chars": len(raw or "")}
@@ -552,7 +624,10 @@ class Tracer:
             "sallm.receipt.omitted_messages": int(receipt.get("omitted_messages") or 0),
             "sallm.receipt.fallbacks": list(receipt.get("fallbacks") or []),
             "sallm.retrieval.hits": len(receipt.get("retrieved") or []),
+            "sallm.receipt.chars_per_token": float(receipt.get("chars_per_token") or 0),
         }
+        if receipt.get("prompt_tokens") is not None:
+            attrs["sallm.receipt.prompt_tokens"] = int(receipt["prompt_tokens"])
         for name in ("system", "retrieval", "history"):
             sec = sections.get(name) or {}
             attrs[f"sallm.receipt.{name}_tokens"] = int(sec.get("tokens") or 0)
@@ -562,7 +637,7 @@ class Tracer:
 
     @staticmethod
     def _stack_attrs(stack, goal="") -> dict:
-        frames = []
+        frames: list[dict] = []
         for f in stack or []:
             if hasattr(f, "skill"):
                 frames.append(
@@ -640,6 +715,7 @@ class Tracer:
             start_ns=start_ns,
             end_ns=end_ns,
             otlp=True,
+            error=stopped == "error",
         )
         if self.metrics is not None:
             self.metrics.observe_turn(

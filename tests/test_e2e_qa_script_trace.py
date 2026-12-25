@@ -159,7 +159,6 @@ def test_e2e_qa_script_twice_trace_coherence(tmp_path, capsys):
     if max_q <= 0 and script.name == "dale_questions.txt":
         max_q = 8  # keep default dale runs tractable
     if max_q > 0 and len(questions) > max_q:
-        keep = set(questions[:max_q])
         # Keep preamble + long context + first max_q questions.
         trimmed = []
         q_seen = 0

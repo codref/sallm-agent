@@ -2,7 +2,7 @@
 
 sallm's protocol is a ```run block. Models trained on native function calling mix in what they
 were trained on: Qwen's ``<tool_call><function=…>`` XML, Hermes JSON, command lines inside
-``<tool_call>`` tags, or a ```run block that is closed with ``</function></tool_call>`` instead of
+``<tool_call>`` tags, Gemma's ``<|tool_call>call:…`` tokens, or a ```run block that is closed with ``</function></tool_call>`` instead of
 a fence. Instead of one regex per shape, :func:`read_calls` walks the reply once:
 
 * an **opener** (```` ```run ````, ``<tool_call>``, ``<function=``) starts a call region;
@@ -51,6 +51,19 @@ _STRAY_LINE_RE = re.compile(
     r"^[ \t]*(?:</tool_calls?>|</function>|</parameter>|</run>)[ \t]*$\n?",
     re.IGNORECASE | re.MULTILINE,
 )
+# Gemma 4's own form, with its arguments or with a command line copied from sallm's protocol:
+#   <|tool_call>call:NAME{key:<|"|>text<|"|>,other:5}<tool_call|>
+#   <|tool_call>call:NAME --flag value >
+_GEMMA_ARGS = r'(?:<\|"\|>.*?<\|"\|>|[^{}<]|<(?!\|"\|>))*?'
+_GEMMA_CALL_RE = re.compile(
+    r"<\|tool_call\|?>\s*(?:call:\s*)?([\w.-]+)"
+    rf"(?:\s*\{{(?P<args>{_GEMMA_ARGS})(?:\}}|\Z)|(?P<line>[^\n]*?)(?=<\|?/?tool_call|```|\n|\Z))"
+    r"\s*(?:<tool_call\|>|<\|?/tool_call\|?>|```(?!\w))?",
+    re.DOTALL,
+)
+_GEMMA_ARG_RE = re.compile(r'([\w-]+)\s*:\s*(?:<\|"\|>(.*?)<\|"\|>|([^,]*))', re.DOTALL)
+_GEMMA_OPEN_RE = re.compile(r"<\|tool_call\|?>")
+_GEMMA_CLOSE_RE = re.compile(r"</?tool_call\|>|<\|/tool_call\|?>")
 _BLANK_RUNS_RE = re.compile(r"\n{3,}")
 
 
@@ -180,7 +193,11 @@ def _markup_commands(body: str) -> tuple[list[list[str]], str]:
     for fn in _XML_FUNCTION_RE.finditer(body):
         found = True
         params = [(m.group(1).strip(), m.group(2).strip("\n")) for m in _XML_PARAM_RE.finditer(fn.group(2))]
-        commands.extend(_call_commands(fn.group(1).strip(" .\t\n"), params))
+        name = fn.group(1).strip(" .\t\n")
+        if name == "run" and not params and fn.group(2).strip():
+            commands.extend(_bare_command_lines(fn.group(2)))  # as in a ```run block
+        else:
+            commands.extend(_call_commands(name, params))
     if found:
         return commands, "function"
     return _bare_command_lines(body), "tool_call"
@@ -188,6 +205,32 @@ def _markup_commands(body: str) -> tuple[list[list[str]], str]:
 
 def _suggest(name: str, known: list[str]) -> list[str]:
     return difflib.get_close_matches(name, known, n=3, cutoff=0.5)
+
+
+def _gemma_call(match: re.Match) -> str:
+    """A Gemma 4 call in the markup the reader below knows."""
+    name, args, line = match.group(1), match.group("args"), match.group("line")
+    if args is None:
+        return f"<tool_call>{name}{(line or '').rstrip(' >`')}</tool_call>"
+    params = "".join(
+        f"<parameter={m.group(1)}>{m.group(2) if m.group(2) is not None else m.group(3).strip()}"
+        "</parameter>"
+        for m in _GEMMA_ARG_RE.finditer(args)
+    )
+    return f"<function={name}>{params}</function>"
+
+
+def _without_gemma_tokens(text: str) -> str:
+    """*text* with Gemma 4 calls in known markup; ```file payloads stay as they are."""
+    if "<|" not in text and "|>" not in text:
+        return text
+    out, pos = [], 0
+    for start, end in [*_file_spans(text), (len(text), len(text))]:
+        part = _GEMMA_CALL_RE.sub(_gemma_call, text[pos:start])
+        part = _GEMMA_OPEN_RE.sub("<tool_call>", part)  # nothing readable after it
+        out += [_GEMMA_CLOSE_RE.sub("", part), text[start:end]]
+        pos = end
+    return "".join(out)
 
 
 def read_calls(text, tool_names=None) -> CallReading:
@@ -200,6 +243,7 @@ def read_calls(text, tool_names=None) -> CallReading:
     """
     text = text or ""
     reading = CallReading(text=text)
+    text = _without_gemma_tokens(text)
     spans = _file_spans(text)
     prose: list[str] = []
     fence_cmds: list[list[str]] = []

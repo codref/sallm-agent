@@ -15,7 +15,7 @@ from peewee import (
     TextField,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 TABLE_NAMES = (
     "SchemaMeta",
@@ -57,7 +57,7 @@ def build_models(database: SqliteDatabase) -> SimpleNamespace:
         session = ForeignKeyField(Session, backref="messages", on_delete="CASCADE")
         role = CharField()
         content = TextField()
-        kind = CharField(default="chat")  # chat | tool | nudge | system | ingest
+        kind = CharField(default="chat")  # chat | tool | nudge | system | ingest | failed
         created_at = FloatField()
         seq = IntegerField()  # order within session
 
@@ -88,6 +88,11 @@ def build_models(database: SqliteDatabase) -> SimpleNamespace:
         text = TextField()
         source_message_ids = TextField(default="")  # comma-separated ints
         created_at = FloatField()
+        # Id of the fact that corrected this one; NULL while it is current. Replaced facts
+        # stay in the table for provenance but are not retrieved.
+        replaced_by = IntegerField(null=True)
+        # Shared memory only: the session the fact comes from. NULL = the session it is stored in.
+        origin = CharField(null=True)
 
     class Attachment(BaseModel):
         """Image file copied beside the session database. Message text stays plain."""
@@ -110,6 +115,7 @@ def build_models(database: SqliteDatabase) -> SimpleNamespace:
         anchor_message_id = IntegerField()
         status = CharField(default="pending")  # pending | done | failed
         created_at = FloatField()
+        attempts = IntegerField(default=0)  # failed tries so far
 
     ns = SimpleNamespace(**{name: locals()[name] for name in TABLE_NAMES})
     ns.ALL_TABLES = tuple(getattr(ns, name) for name in TABLE_NAMES)

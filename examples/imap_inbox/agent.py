@@ -191,7 +191,9 @@ def build_trace(
     )
     if metrics_port:
         metrics = SessionMetrics(tracer.session_id)
-        metrics.start_server(port=int(metrics_port))
+        # 0.0.0.0 lets the Prometheus of docker-compose.yml read it.
+        host = (os.environ.get("SALLM_METRICS_HOST") or "").strip() or "127.0.0.1"
+        metrics.start_server(host=host, port=int(metrics_port))
         tracer.metrics = metrics
     return tracer
 

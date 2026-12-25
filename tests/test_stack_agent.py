@@ -192,6 +192,7 @@ def test_stacked_agent_resume(tmp_path):
         agent = Agent(
             tools={},
             state_path=tmp_path / "s.db",
+            always_control=True,
             vector_store=store,
             embedder=_Emb(),
             session_id="s1",
@@ -222,6 +223,7 @@ def test_stacked_agent_resume(tmp_path):
         agent2 = Agent(
             tools={},
             state_path=agent_path,
+            always_control=True,
             vector_store=store,
             embedder=_Emb(),
             session_id=sid,
@@ -232,15 +234,14 @@ def test_stacked_agent_resume(tmp_path):
         assert "PURPLE" in (r2.get("answer") or "")
 
 
-def test_schema_version_2(tmp_path):
+def test_new_state_file_has_the_current_schema(tmp_path):
     from sallm.state import SessionRepository
     from sallm.state.models import SCHEMA_VERSION
 
     repo = SessionRepository(tmp_path / "v2.db")
     SchemaMeta, PendingExtract = repo.m.SchemaMeta, repo.m.PendingExtract
-    assert SCHEMA_VERSION == 3
     row = SchemaMeta.get(SchemaMeta.key == "version")
-    assert row.value == "3"
+    assert row.value == str(SCHEMA_VERSION)
     repo.ensure_session("s")
     job = repo.enqueue_extract("s", 1)
     assert job.status == "pending"
@@ -298,6 +299,7 @@ def test_extract_waterfall_runs_before_return(tmp_path):
         agent = Agent(
             tools={},
             state_path=tmp_path / "w.db",
+            always_control=True,
             vector_store=store,
             embedder=_Emb(),
             session_id="w",
@@ -340,6 +342,7 @@ def test_extract_queue_defers_until_next_ask(tmp_path):
         agent = Agent(
             tools={},
             state_path=tmp_path / "q.db",
+            always_control=True,
             vector_store=store,
             embedder=_Emb(),
             session_id="q1",
@@ -408,6 +411,7 @@ def test_extract_miss_flush_retries_retrieve(tmp_path):
         agent = Agent(
             tools={},
             state_path=tmp_path / "m.db",
+            always_control=True,
             vector_store=store,
             embedder=_Emb(),
             session_id="m1",

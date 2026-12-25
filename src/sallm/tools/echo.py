@@ -13,18 +13,17 @@ def main(argv=None) -> int:
     )
     parser.add_argument(
         "text",
-        nargs="?",
-        default="",
+        nargs="*",
         help="Text to echo (or use --text)",
     )
     parser.add_argument(
         "--text",
         dest="text_flag",
-        default=None,
+        nargs="+",
         help="Text to echo (overrides positional)",
     )
     args = parser.parse_args(argv)
-    value = args.text_flag if args.text_flag is not None else args.text
+    value = " ".join(args.text_flag or args.text)
     sys.stdout.write(str(value))
     if value and not str(value).endswith("\n"):
         sys.stdout.write("\n")

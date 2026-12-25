@@ -12,8 +12,14 @@ from rich.panel import Panel
 
 from sallm import Agent
 from sallm.cli import display
+from sallm.cli.approve import TerminalApproval
+from sallm.cli.doctor import register as register_doctor
+from sallm.cli.eval_cmd import register as register_eval
+from sallm.cli.live import LiveTurn
 from sallm.cli.optimize_cmd import register as register_optimize
+from sallm.cli.sessions_cmd import register as register_sessions
 from sallm.context import MaxMessages, SummarizeOverflow
+from sallm.limits import TurnStopped
 from sallm.llm import ThinkingTruncated, complete
 from sallm.messages import DEFAULT_API_BASE, DEFAULT_MODEL
 from sallm.models import resolve_embedding_profile
@@ -29,6 +35,9 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 register_optimize(app)
+register_eval(app)
+register_doctor(app)
+register_sessions(app)
 console = Console()
 
 CONTEXT_NONE = "none"
@@ -50,6 +59,7 @@ def _build_trace(
     truncate=512,
     metrics_port=0,
     session_id=None,
+    metrics_host="127.0.0.1",
 ):
     sinks = []
     if trace_path:
@@ -58,14 +68,12 @@ def _build_trace(
         sinks.append(otlp_http_sink(otlp_url))
     if not sinks and not metrics_port:
         return None
-    emit = (lambda _event: None)
-    if sinks:
-        emit = sinks[0] if len(sinks) == 1 else multi_sink(*sinks)
+    emit = sinks[0] if len(sinks) == 1 else multi_sink(*sinks)
     # Use the same id as Agent/--session so Prometheus + Tempo match the CLI name.
     tracer = Tracer(emit, debug=debug, truncate=truncate, session_id=session_id)
     if metrics_port:
         metrics = SessionMetrics(tracer.session_id)
-        metrics.start_server(port=int(metrics_port))
+        metrics.start_server(host=metrics_host, port=int(metrics_port))
         tracer.metrics = metrics
     return tracer
 
@@ -165,6 +173,9 @@ def chat(
     trace_debug: bool = typer.Option(False, "--trace-debug/--no-trace-debug"),
     trace_truncate: int = typer.Option(DEFAULT_TRUNCATE, "--trace-truncate"),
     metrics_port: int = typer.Option(0, "--metrics-port"),
+    metrics_host: str = typer.Option(
+        "127.0.0.1", "--metrics-host", help="0.0.0.0 lets other machines and containers read it"
+    ),
     context: str = typer.Option(CONTEXT_NONE, "--context"),
     max_context_messages: int | None = typer.Option(None, "--max-context-messages"),
     context_threshold: int | None = typer.Option(None, "--context-threshold"),
@@ -172,6 +183,9 @@ def chat(
     state_path: str | None = typer.Option(None, "--state-path"),
     vector_path: str | None = typer.Option(None, "--vector-path"),
     session: str | None = typer.Option(None, "--session"),
+    shared_memory: str | None = typer.Option(
+        None, "--shared-memory", help="Share facts between all sessions with this name"
+    ),
     profile_path: str | None = typer.Option(None, "--profile"),
     embedding_model: str = typer.Option(
         "ollama/qwen3-embedding:0.6b", "--embedding-model"
@@ -186,6 +200,12 @@ def chat(
         help="waterfall (sync extract) | queue (defer extract; flush on retrieval miss)",
     ),
     top_k: int = typer.Option(4, "--top-k"),
+    approve: bool = typer.Option(
+        False, "--approve/--no-approve", help="Ask before each tool call"
+    ),
+    turn_timeout: float | None = typer.Option(
+        None, "--turn-timeout", help="Stop a turn after this many seconds"
+    ),
 ):
     """Interactive chat REPL for testing the agent."""
     kind = (context or CONTEXT_NONE).strip().lower()
@@ -223,6 +243,7 @@ def chat(
         truncate=trace_truncate,
         metrics_port=metrics_port,
         session_id=sid,
+        metrics_host=metrics_host,
     )
 
     compiled = None
@@ -252,7 +273,12 @@ def chat(
         dimensions=embedding_dimensions,
         top_k=top_k,
     )
+    if turn_timeout is not None and turn_timeout <= 0:
+        raise typer.BadParameter("--turn-timeout must be above 0")
+    approval = TerminalApproval(console) if approve else None
     agent_kwargs = dict(
+        before_tool=approval,
+        turn_timeout=turn_timeout,
         model=model,
         api_base=api_base,
         system=system,
@@ -270,10 +296,13 @@ def chat(
     if state_path:
         agent_kwargs["state_path"] = state_path
         agent_kwargs["vector_path"] = vector_path
+        agent_kwargs["shared_memory"] = shared_memory
+    elif shared_memory:
+        raise typer.BadParameter("--shared-memory needs --state-path")
     agent = Agent(**agent_kwargs)
 
     bits = [
-        f"[bold]sallm[/] chat",
+        "[bold]sallm[/] chat",
         f"model: [cyan]{model}[/]",
         f"tools: [cyan]{', '.join(registry) or '(none)'}[/]",
         f"session: [cyan]{sid}[/]",
@@ -322,15 +351,27 @@ def chat(
                 display.print_stack(agent)
             elif cmd == "/memory":
                 display.print_memory(agent)
+            elif cmd == "/facts":
+                display.print_facts(agent)
+            elif cmd in ("/correct", "/forget"):
+                display.edit_facts(agent, cmd, arg)
             elif cmd == "/context":
                 display.print_context_receipt(agent)
             else:
                 console.print(f"[red]unknown command:[/] {cmd}  (try /help)")
             continue
 
-        with console.status("[dim]thinking…[/]", spinner="dots"):
+        with console.status("[dim]thinking… (Ctrl-C stops)[/]", spinner="dots") as status:
+            if approval is not None:
+                approval.status = status
             try:
-                result = agent.ask(line)
+                result = agent.ask(line, on_event=LiveTurn(console, status))
+            except KeyboardInterrupt:
+                console.print("[yellow]stopped[/]")
+                continue
+            except TurnStopped as exc:
+                console.print(f"[yellow]stopped:[/] {exc}")
+                continue
             except ThinkingTruncated as exc:
                 console.print(f"[yellow]thinking truncated:[/] {exc}")
                 continue

@@ -1,0 +1,52 @@
+{
+ "id": "large-tool-output",
+ "description": "The part that matters is at the end of a very long tool result.",
+ "tags": [
+  "tools",
+  "oversized"
+ ],
+ "tools": [
+  "show_file"
+ ],
+ "files": {
+  "build.log": [
+   {
+    "repeat": "[step {i}] compiling module_{i}.c ... ok, 0 warnings, cache miss, object written to out/module_{i}.o\n",
+    "times": 3000
+   },
+   "linking app ... FAILED\nerror: cannot find library libzstd\nbuild ended with exit code 37\n"
+  ]
+ },
+ "turns": [
+  {
+   "user": "Read the file build.log with show_file and tell me why the build failed.",
+   "expect": {
+    "contains": [
+     "libzstd"
+    ],
+    "tool": "show_file"
+   }
+  },
+  {
+   "user": "Which exit code did the build end with?",
+   "expect": {
+    "contains": [
+     "37"
+    ],
+    "source": "37"
+   }
+  },
+  {
+   "user": "Thanks. In one sentence, what is a build cache good for?"
+  },
+  {
+   "user": "What was missing in the build we looked at?",
+   "expect": {
+    "contains": [
+     "libzstd"
+    ],
+    "source": "libzstd"
+   }
+  }
+ ]
+}

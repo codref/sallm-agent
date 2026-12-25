@@ -1,0 +1,85 @@
+{
+ "id": "similar-entities",
+ "description": "Several people and values of the same kind must not be mixed up.",
+ "tags": [
+  "recall"
+ ],
+ "turns": [
+  {
+   "user": "Team phone extensions: Anna is 204, Bruno is 219, Chiara is 231."
+  },
+  {
+   "user": "Anna works on billing, Bruno on search, Chiara on the mobile app."
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "glass"
+    },
+    {
+     "passage": "canals"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "bees"
+    },
+    {
+     "passage": "paper"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Last one for now. Reply only with OK.\n\n",
+    {
+     "passage": "tides"
+    },
+    {
+     "passage": "maps"
+    }
+   ]
+  },
+  {
+   "user": "What is Bruno's extension?",
+   "expect": {
+    "contains": [
+     "219"
+    ],
+    "absent": [
+     "204",
+     "231"
+    ],
+    "source": "219"
+   }
+  },
+  {
+   "user": "Who works on the mobile app?",
+   "expect": {
+    "contains": [
+     "Chiara"
+    ],
+    "source": "mobile app"
+   }
+  },
+  {
+   "user": "What is the extension of the person who works on billing?",
+   "expect": {
+    "contains": [
+     "204"
+    ],
+    "source": "204"
+   }
+  },
+  {
+   "user": "What is Dario's extension?",
+   "expect": {
+    "unknown": true
+   }
+  }
+ ]
+}

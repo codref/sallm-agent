@@ -1,0 +1,86 @@
+{
+ "id": "italian",
+ "description": "The whole session is in Italian.",
+ "tags": [
+  "italian",
+  "recall"
+ ],
+ "turns": [
+  {
+   "user": "Ciao! Ti lascio qualche appunto: il codice del cancello è 7391 e l'idraulico si chiama Bruno Ferri."
+  },
+  {
+   "user": "La riunione di condominio è giovedì alle 18:30 nella sala al primo piano."
+  },
+  {
+   "user": [
+    "Ecco un testo da leggere. Rispondi solo con OK.\n\n",
+    {
+     "passage": "pane"
+    },
+    {
+     "passage": "glass"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Un altro testo, rispondi solo con OK.\n\n",
+    {
+     "passage": "canals"
+    },
+    {
+     "passage": "bees"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Ultimo testo, rispondi solo con OK.\n\n",
+    {
+     "passage": "tides"
+    },
+    {
+     "passage": "maps"
+    }
+   ]
+  },
+  {
+   "user": "Qual è il codice del cancello?",
+   "expect": {
+    "contains": [
+     "7391"
+    ],
+    "source": "7391"
+   }
+  },
+  {
+   "user": "Come si chiama l'idraulico?",
+   "expect": {
+    "contains": [
+     "Ferri"
+    ],
+    "source": "Ferri"
+   }
+  },
+  {
+   "user": "A che ora è la riunione di condominio?",
+   "expect": {
+    "contains": [
+     [
+      "18:30",
+      "18.30",
+      "sei e mezza"
+     ]
+    ],
+    "source": "18:30"
+   }
+  },
+  {
+   "user": "Quanto costa l'abbonamento della palestra?",
+   "expect": {
+    "unknown": true
+   }
+  }
+ ]
+}

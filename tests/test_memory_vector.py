@@ -31,7 +31,7 @@ class FakeEmbedder:
         if "weather" in t or "unrelated" in t:
             vec[6] = 5.0
             vec[7] = 5.0
-        for i, ch in enumerate(t[:32]):
+        for i in range(len(t[:32])):
             vec[i % 8] += 0.01
         n = math.sqrt(sum(x * x for x in vec)) or 1.0
         return [x / n for x in vec]

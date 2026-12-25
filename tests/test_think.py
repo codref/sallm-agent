@@ -20,7 +20,7 @@ def test_react_passes_think_false():
     profile = resolve_model_profile("ollama/qwen3.5:0.8b", think=False)
     assert profile.think is False
 
-    with patch("sallm.legacy_ask.complete", return_value=_fake_llm()) as mocked:
+    with patch("sallm.turn.complete", return_value=_fake_llm()) as mocked:
         agent = Agent(tools={}, profile=profile, model=profile.model)
         agent.ask("hi")
         assert mocked.called
@@ -30,7 +30,7 @@ def test_react_passes_think_false():
 
 def test_react_forwards_temperature():
     profile = resolve_model_profile("ollama/qwen3.5:0.8b", think=False, temperature=0.2)
-    with patch("sallm.legacy_ask.complete", return_value=_fake_llm()) as mocked:
+    with patch("sallm.turn.complete", return_value=_fake_llm()) as mocked:
         agent = Agent(tools={}, profile=profile, model=profile.model)
         agent.ask("hi")
         assert mocked.call_args.kwargs.get("temperature") == 0.2
@@ -86,7 +86,7 @@ def _fake_litellm_response(content="ok", reasoning=None, finish_reason="stop"):
 
 def test_react_forwards_think_level():
     profile = resolve_model_profile("ollama/qwen3.5:0.8b", think="low")
-    with patch("sallm.legacy_ask.complete", return_value=_fake_llm()) as mocked:
+    with patch("sallm.turn.complete", return_value=_fake_llm()) as mocked:
         agent = Agent(tools={}, profile=profile, model=profile.model)
         agent.ask("hi")
         assert mocked.call_args.kwargs.get("think") == "low"
@@ -152,7 +152,7 @@ def test_react_omits_think_by_default():
     """Gemma default profile leaves think unset so complete() gets no think kwarg."""
     assert ModelProfile().think is None
 
-    with patch("sallm.legacy_ask.complete", return_value=_fake_llm()) as mocked:
+    with patch("sallm.turn.complete", return_value=_fake_llm()) as mocked:
         agent = Agent(tools={})
         agent.ask("hi")
         assert "think" not in mocked.call_args.kwargs
@@ -258,3 +258,26 @@ def test_complete_says_when_the_model_stopped_without_a_reply():
         else:
             raise AssertionError("expected ThinkingTruncated")
     assert call.call_count == 2
+
+
+def test_a_reply_lost_to_unasked_thinking_is_tried_again_without():
+    """``think`` unset: the model may think anyway and use up the whole budget."""
+    from sallm.llm import complete
+
+    cut = _fake_litellm_response(content="", reasoning="hmm", finish_reason="stop")
+    cut.usage.completion_tokens = 256
+    good = _fake_litellm_response(content="ORANGE-19")
+    with patch("sallm.llm.completion", side_effect=[cut, good]) as call:
+        out = complete(model="ollama/gemma4:e4b-it-qat", messages=[], max_tokens=256)
+    assert out["content"] == "ORANGE-19"
+    second = call.call_args_list[1].kwargs
+    assert second["think"] is False and second["max_tokens"] == 512
+
+
+def test_an_empty_reply_without_thinking_is_returned_as_it_is():
+    from sallm.llm import complete
+
+    empty = _fake_litellm_response(content="")
+    with patch("sallm.llm.completion", return_value=empty) as call:
+        assert complete(model="openai/m", messages=[], max_tokens=256)["content"] == ""
+    assert call.call_count == 1

@@ -1,0 +1,56 @@
+{
+ "id": "remembered-notes",
+ "description": "Notes given with remember(), asked about later.",
+ "tags": [
+  "ingest",
+  "recall"
+ ],
+ "turns": [
+  {
+   "remember": [
+    "Workshop notes, Monday.\nThe laser cutter is booked by Ines on Tuesday morning. Its air filter was replaced on 3 June. The spare key hangs behind the blue cabinet.\n",
+    {
+     "passage": "paper"
+    },
+    "\nWorkshop notes, Friday.\nThe kiln must not go above 1180 degrees until the new thermocouple arrives. Order number for the thermocouple: TC-5528. Omar collects the parcel.\n"
+   ],
+   "label": "notes"
+  },
+  {
+   "user": "Where is the spare key of the workshop?",
+   "expect": {
+    "contains": [
+     "blue cabinet"
+    ],
+    "source": "blue cabinet"
+   }
+  },
+  {
+   "user": "What is the highest temperature allowed for the kiln at the moment?",
+   "expect": {
+    "contains": [
+     "1180"
+    ],
+    "source": "1180"
+   }
+  },
+  {
+   "user": "What is the order number of the thermocouple?",
+   "expect": {
+    "contains": [
+     "TC-5528"
+    ],
+    "source": "TC-5528"
+   }
+  },
+  {
+   "user": "Who booked the laser cutter?",
+   "expect": {
+    "contains": [
+     "Ines"
+    ],
+    "source": "Ines"
+   }
+  }
+ ]
+}

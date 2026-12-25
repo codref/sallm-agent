@@ -8,17 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from sallm.cli.chat import iter_prompts
+from sallm.evaluation import declines
 from sallm.optimization.metrics import contains_all
-
-
-_DENIAL_RE = re.compile(
-    r"(do not contain|does not contain|no (specific|explicit) mention|"
-    r"retrieved memor(?:y|ies) do not|provided transcripts? do not|"
-    r"impossible to (state|determine)|not (mentioned|stated) in|"
-    r"i do not have (any )?(specific )?information|"
-    r"not named at the end|not have any mention)",
-    re.I,
-)
 
 
 @dataclass
@@ -178,7 +169,7 @@ def score_run(
         answer = answers_by_question.get(q) or answers_by_question.get(exp.question) or ""
         quality = contains_all(answer, exp.contains) if exp.contains else 1.0
         mandatory_fail = bool(exp.mandatory and quality < 1.0)
-        denial = bool(_DENIAL_RE.search(answer))
+        denial = declines(answer)
         omitted = hits = total = budget = turn_index = None
         if question_turn_index and trace_attrs_by_turn:
             ti = question_turn_index.get(q)

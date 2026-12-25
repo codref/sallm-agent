@@ -1,0 +1,88 @@
+{
+ "id": "recall-after-filler",
+ "description": "Facts told early, asked after the recent history has moved on.",
+ "tags": [
+  "recall"
+ ],
+ "turns": [
+  {
+   "user": "Some things for later: my badge number is 4417 and the staging server is called heron."
+  },
+  {
+   "user": "The project review is on 14 March, and Priya Nair approves the budget."
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "glass"
+    },
+    {
+     "passage": "canals"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "bees"
+    },
+    {
+     "passage": "paper"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Last one for now. Reply only with OK.\n\n",
+    {
+     "passage": "tides"
+    },
+    {
+     "passage": "maps"
+    }
+   ]
+  },
+  {
+   "user": "What is my badge number?",
+   "expect": {
+    "contains": [
+     "4417"
+    ],
+    "source": "4417"
+   }
+  },
+  {
+   "user": "What is the staging server called?",
+   "expect": {
+    "contains": [
+     "heron"
+    ],
+    "source": "heron"
+   }
+  },
+  {
+   "user": "When is the project review?",
+   "expect": {
+    "contains": [
+     [
+      "14 March",
+      "March 14",
+      "14th of March"
+     ]
+    ],
+    "source": "14 March"
+   }
+  },
+  {
+   "user": "Who approves the budget?",
+   "expect": {
+    "contains": [
+     "Priya"
+    ],
+    "source": "Priya"
+   }
+  }
+ ]
+}

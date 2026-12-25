@@ -26,7 +26,8 @@ How to run (from the repo root)
 Telemetry defaults: --otlp http://localhost:4318 --metrics-port 9464
 Disable with --no-otlp and --metrics-port 0.
 
-WARNING: bash_run executes real commands as your user.
+WARNING: bash_run executes real commands as your user. It asks before each one, except with
+--yes or --script.
 
 Slash commands: /help /clear /context /memory /stack /feed [N] /remember /quit
 
@@ -52,6 +53,7 @@ if str(HERE) not in sys.path:
 from hist_common import load_env  # noqa: E402
 
 from sallm import Agent, CliTool, RetrievalConfig, Skill, SkillRegistry  # noqa: E402
+from sallm.cli.approve import TerminalApproval  # noqa: E402
 from sallm.prom import SessionMetrics  # noqa: E402
 from sallm.trace import (  # noqa: E402
     DEFAULT_TRUNCATE,
@@ -187,7 +189,9 @@ def build_trace(
     )
     if metrics_port:
         metrics = SessionMetrics(tracer.session_id)
-        metrics.start_server(port=int(metrics_port))
+        # 0.0.0.0 lets the Prometheus of docker-compose.yml read it.
+        host = (os.environ.get("SALLM_METRICS_HOST") or "").strip() or "127.0.0.1"
+        metrics.start_server(host=host, port=int(metrics_port))
         tracer.metrics = metrics
     return tracer
 
@@ -494,6 +498,11 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_TRUNCATE,
         help=f"Max chars per traced field (default: {DEFAULT_TRUNCATE})",
     )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Run bash_run commands without asking (a --script never asks)",
+    )
     args = parser.parse_args(argv)
 
     load_env(HERE / ".env")
@@ -520,6 +529,9 @@ def main(argv: list[str] | None = None) -> int:
         truncate=args.trace_truncate,
     )
     agent = build_agent(args.session, trace=tracer)
+    approval = None
+    if not args.yes and not args.script:
+        approval = agent.before_tool = TerminalApproval(console, only={"bash_run"})
 
     tel_bits = []
     if otlp_url:
@@ -560,9 +572,14 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             continue
 
-        with console.status("[dim]thinking…[/]", spinner="dots"):
+        with console.status("[dim]thinking… (Ctrl-C stops)[/]", spinner="dots") as status:
+            if approval is not None:
+                approval.status = status
             try:
                 result = agent.ask(line)
+            except KeyboardInterrupt:
+                console.print("[yellow]stopped[/]")
+                continue
             except Exception as exc:
                 console.print(f"[red]error:[/] {exc}")
                 continue

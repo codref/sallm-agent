@@ -35,10 +35,21 @@ class EmbeddingProfile:
 
     model: str = "ollama/qwen3-embedding:0.6b"
     api_base: str = DEFAULT_API_BASE
+    # OpenAI-compatible credential and headers. When unset, the Agent passes on the chat
+    # model's, but only if both use the same ``api_base``.
+    api_key: str | None = None
+    extra_headers: dict | None = None
+    # Seconds before a request is given up, and retries after a connection error.
+    # None = the defaults in ``sallm.retry``.
+    request_timeout: float | None = None
+    request_retries: int | None = None
     dimensions: int = 1024
     chunk_tokens: int = 512
     chunk_overlap: int = 64
     top_k: int = 4
+    # Hits with a lower cosine similarity to the query are left out (stores that report
+    # ``VectorHit.similarity``). The right value depends on the embedding model; None = keep all.
+    min_similarity: float | None = None
     # Qwen query side: Instruct + Query. Documents stay unprefixed.
     instruct_template: str = (
         "Instruct: Retrieve conversation passages relevant to the "
@@ -96,6 +107,15 @@ class ModelProfile:
     # start of the history stays put across turns and the server can reuse its
     # KV cache. 0 = a quarter of the history budget.
     history_step_tokens: int = 0
+    # Seconds before a model request is given up, and how often a connection error, rate
+    # limit or 5xx is tried again. None = the defaults in ``sallm.retry``.
+    request_timeout: float | None = None
+    request_retries: int | None = None
+    # Ask the server for JSON that follows a schema when extracting facts (also in
+    # ``remember``). None = for Ollama models only; other servers do not all support it.
+    json_schema: bool | None = None
+    # Characters per token assumed before the server has reported real counts.
+    chars_per_token: float = 4.0
     version: str = "gemma4-e4b-v1"
 
     def helper(self) -> "ModelProfile":
@@ -117,8 +137,23 @@ class ModelProfile:
             kw["api_key"] = self.api_key
         if self.extra_headers:
             kw["extra_headers"] = dict(self.extra_headers)
+        if self.request_timeout is not None:
+            kw["timeout"] = float(self.request_timeout)
+        if self.request_retries is not None:
+            kw["retries"] = int(self.request_retries)
         return kw
 
+
+def json_kwargs(profile: ModelProfile, *, max_tokens: int, schema: dict) -> dict:
+    """``complete_kwargs`` for a call that must return JSON, with its schema if the profile
+    allows it. Separate for the same reason as :func:`react_kwargs`."""
+    kw = profile.complete_kwargs(max_tokens=max_tokens, json_mode=True)
+    wanted = getattr(profile, "json_schema", None)
+    if wanted is None:
+        wanted = profile.model.startswith(("ollama/", "ollama_chat/"))
+    if wanted:
+        kw["json_schema"] = schema
+    return kw
 
 
 def react_kwargs(profile: ModelProfile, *, max_tokens: int) -> dict:
@@ -142,8 +177,10 @@ _PROFILES: dict[str, ModelProfile] = {
 }
 
 _EMBEDDINGS: dict[str, EmbeddingProfile] = {
-    "ollama/qwen3-embedding:0.6b": EmbeddingProfile(),
-    "qwen3-embedding:0.6b": EmbeddingProfile(),
+    # 0.25 was measured on this model: questions about other topics mostly score 0.14-0.25
+    # against stored text, while a right answer inside a long chunk can be as low as 0.30.
+    "ollama/qwen3-embedding:0.6b": EmbeddingProfile(min_similarity=0.25),
+    "qwen3-embedding:0.6b": EmbeddingProfile(min_similarity=0.25),
 }
 
 

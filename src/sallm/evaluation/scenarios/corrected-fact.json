@@ -1,0 +1,98 @@
+{
+ "id": "corrected-fact",
+ "description": "A fact is corrected; the newer one must win after both left the history.",
+ "tags": [
+  "correction"
+ ],
+ "turns": [
+  {
+   "user": "The database listens on port 5433. Backups run every night at 02:00."
+  },
+  {
+   "user": "Our contact at the hosting company is Marta Keller."
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "glass"
+    },
+    {
+     "passage": "canals"
+    }
+   ]
+  },
+  {
+   "user": "Correction: the database port is now 6010, we moved it today."
+  },
+  {
+   "user": "Also, Marta Keller left. Our new contact there is Tobias Lang."
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "bees"
+    },
+    {
+     "passage": "paper"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Last one for now. Reply only with OK.\n\n",
+    {
+     "passage": "tides"
+    },
+    {
+     "passage": "maps"
+    }
+   ]
+  },
+  {
+   "user": [
+    "One more text, reply only with OK.\n\n",
+    {
+     "passage": "canals"
+    },
+    {
+     "passage": "pane"
+    }
+   ]
+  },
+  {
+   "user": "Which port does the database listen on now?",
+   "expect": {
+    "contains": [
+     "6010"
+    ],
+    "source": "6010"
+   }
+  },
+  {
+   "user": "Who is our contact at the hosting company?",
+   "expect": {
+    "contains": [
+     "Tobias"
+    ],
+    "source": "Tobias"
+   }
+  },
+  {
+   "user": "At what time do backups run?",
+   "expect": {
+    "contains": [
+     [
+      "02:00",
+      "2:00",
+      "2 am",
+      "2am",
+      "2 a.m."
+     ]
+    ],
+    "source": "02:00"
+   }
+  }
+ ]
+}

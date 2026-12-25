@@ -7,16 +7,25 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from sallm.attachments import content_parts
-from sallm.context import estimate_tokens
+from sallm.context import CHARS_PER_TOKEN, estimate_tokens
+from sallm.memory.text import contains_key, text_key
 from sallm.memory.types import VectorHit
 from sallm.messages import assistant, system, user
 from sallm.models import ModelProfile
 from sallm.prompt import RESULTS_PREFIX
+from sallm.tools.runner import clip_middle
 
 # Marks the user message that starts a turn (set by Agent.ask).
 TURN_QUESTION_KEY = "sallm_turn_question"
 # Marks the per-turn context message built by compile_prompt_messages.
 TURN_CONTEXT_KEY = "sallm_turn_context"
+# Row id of a user message in the state file. Never sent to the LLM.
+MESSAGE_ID_KEY = "sallm_message_id"
+
+# Below this many tokens a cut message says too little to be worth keeping.
+_MIN_CUT_TOKENS = 100
+# Characters of a memory id shown to the model; the receipt has the whole id.
+_SHOWN_ID = 8
 
 
 @dataclass
@@ -39,6 +48,13 @@ class ContextReceipt:
     omitted_messages: int = 0
     fallbacks: list[str] = field(default_factory=list)
     total_tokens: int = 0
+    # Memory found but not sent: ``{"id", "reason"}`` with reason low_similarity, repeat,
+    # replaced (a corrected fact) or in_history (the text is already in the prompt).
+    skipped_memory: list[dict] = field(default_factory=list)
+    # ``total_tokens`` is an estimate made with this ratio; ``prompt_tokens`` is what the
+    # server counted for the same prompt (None when it does not say).
+    chars_per_token: float = CHARS_PER_TOKEN
+    prompt_tokens: int | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -46,6 +62,8 @@ class ContextReceipt:
             "profile_version": self.profile_version,
             "budget": self.budget,
             "total_tokens": self.total_tokens,
+            "prompt_tokens": self.prompt_tokens,
+            "chars_per_token": self.chars_per_token,
             "omitted_messages": self.omitted_messages,
             "fallbacks": list(self.fallbacks),
             "sections": [
@@ -58,18 +76,19 @@ class ContextReceipt:
                 for s in self.sections
             ],
             "retrieved": list(self.retrieved),
+            "skipped_memory": list(self.skipped_memory),
         }
 
 
-def _fit(text: str, budget: int) -> tuple[str, int, bool]:
+def _fit(text: str, budget: int, ratio: float) -> tuple[str, int, bool]:
     if budget <= 0 or not text:
         return "", 0, bool(text)
-    tokens = estimate_tokens(text)
+    tokens = estimate_tokens(text, ratio)
     if tokens <= budget:
         return text, tokens, False
-    cut = max(1, budget * 4)
+    cut = max(1, int(budget * ratio))
     trimmed = text[:cut].rstrip() + "…"
-    return trimmed, estimate_tokens(trimmed), True
+    return trimmed, estimate_tokens(trimmed, ratio), True
 
 
 def _stable_system(prompt) -> str:
@@ -135,7 +154,87 @@ def _stable_start(costs: list[int], budget: int, step: int) -> int | None:
     return None
 
 
-def _newest_first(rest: list[dict], budget: int, image_tokens: int):
+def _cut(msg: dict, budget: int, ratio: float) -> dict:
+    """``msg`` with its text cut in the middle to ``budget`` estimated tokens."""
+    return {**msg, "content": clip_middle(_message_text(msg), max(1, int(budget * ratio)))[0]}
+
+
+def _fit_turn(
+    turn: list[dict], costs: list[int], budget: int, ratio: float
+) -> tuple[list[dict], int]:
+    """This turn's question and as many of its tool steps as fit. Returns ``(kept, cut)``.
+
+    The question always stays; only when it is larger than its share is its middle cut. The
+    steps get the rest, newest first. A large tool result is cut rather than dropped, and
+    leaves up to half of the room to the steps before it.
+    """
+    question, steps = turn[0], turn[1:]
+    cut = 0
+    share = max(budget // 2, budget - sum(costs[1:])) - 2  # 2 = overhead per message
+    if costs[0] - 2 > share:
+        question = _cut(question, share, ratio)
+        cut += 1
+    left = budget - estimate_tokens(_message_text(question), ratio) - 2
+    kept: list[dict] = []
+    older = sum(costs[1:])
+    for msg, cost in zip(reversed(steps), reversed(costs[1:])):
+        older -= cost
+        room = left - min(older, left // 2)
+        if cost > room:
+            if room < _MIN_CUT_TOKENS:
+                break
+            msg = _cut(msg, room - 2, ratio)
+            cost = estimate_tokens(_message_text(msg), ratio) + 2
+            cut += 1
+        kept.append(msg)
+        left -= cost
+    kept.reverse()
+    return [question, *kept], cut
+
+
+def _visible_ids(hits: list[VectorHit], kept: list[dict]) -> set[str]:
+    """Hits whose text can already be read in the history that is being sent."""
+    if not hits or not kept:
+        return set()
+    history = [text_key(_message_text(m)) for m in kept]
+    return {h.id for h in hits if any(contains_key(text, text_key(h.text)) for text in history)}
+
+
+# Memory stands closer to the question than the history does, so without this small models
+# believe an outdated passage more than a correction in the conversation.
+OLDER_NOTE = "(Older than the conversation above. Where they differ, the conversation is right.)"
+
+
+_LONG_PASSAGE = 600  # characters
+
+
+def _older_ids(hits: list[VectorHit], history: list[dict]) -> set[str]:
+    """Hits written down before the first message of the ``history`` shown."""
+    first = next((m[MESSAGE_ID_KEY] for m in history if m.get(MESSAGE_ID_KEY)), None)
+    if first is None:
+        return set()
+    return {h.id for h in hits if (h.source_id or "").isdigit() and int(h.source_id or 0) < first}
+
+
+def _memory_line(hit: VectorHit, *, older: bool = False) -> str:
+    # The full id is a 64-digit hash that costs a small model some 40 tokens per passage.
+    head = f"[mem id={hit.id[:_SHOWN_ID]} source={hit.source_id or '-'} score={hit.score:.3f}"
+    session = (hit.metadata or {}).get("session")
+    head += f" from another conversation: {session}]" if session else "]"
+    newer = (hit.metadata or {}).get("corrected_by") or []
+    if newer:
+        # After the text: small models read past a note that stands before it. The budget cuts
+        # the end of a long passage, so there the note stands before the text too.
+        note = f"(Part of this is out of date. Now: {' '.join(newer)})"
+        if len(hit.text) > _LONG_PASSAGE:
+            head += "\n" + note
+        return f"{head}\n{hit.text}\n{note}"
+    if older:
+        head += "\n" + OLDER_NOTE
+    return f"{head}\n{hit.text}"
+
+
+def _newest_first(rest: list[dict], budget: int, image_tokens: int, ratio: float):
     """Keep the newest messages that fit; trim the newest one if it alone is too big."""
     kept: list[dict] = []
     hist_tokens = 0
@@ -146,11 +245,11 @@ def _newest_first(rest: list[dict], budget: int, image_tokens: int):
         if _question_attachments(msg) and not charged_question:
             extra = image_tokens
             charged_question = True
-        t = estimate_tokens(content) + 2 + extra
+        t = estimate_tokens(content, ratio) + 2 + extra
         if hist_tokens + t > budget and kept:
             break
         if hist_tokens + t > budget and not kept:
-            content, t, _ = _fit(content, max(0, budget - extra))
+            content, t, _ = _fit(content, max(0, budget - extra), ratio)
             t += extra
             kept.append(_copy_message(msg, content))
             hist_tokens += t
@@ -169,6 +268,8 @@ def compile_prompt_messages(
     hits: list[VectorHit],
     retrieval_budget: int | None = None,
     history_budget: int | None = None,
+    spare_hits: list[VectorHit] | None = None,
+    chars_per_token: float = CHARS_PER_TOKEN,
 ) -> tuple[list[dict], ContextReceipt]:
     """Assemble the prompt under the profile budget, cache-friendly.
 
@@ -179,23 +280,37 @@ def compile_prompt_messages(
     Everything that changes between turns comes after the history, so a
     server with prefix caching (llama.cpp, Ollama, vLLM) only recomputes the
     newest messages instead of the whole conversation.
+
+    A hit whose text the history already shows is not sent again; the next of
+    ``spare_hits`` takes its place.
     """
+    ratio = chars_per_token
     receipt = ContextReceipt(
         profile=profile.model,
         profile_version=profile.version,
         budget=profile.prompt_budget,
+        chars_per_token=ratio,
     )
     messages: list[dict] = []
 
+    rest = list(recent_messages)
+    if rest and rest[0].get("role") == "system":
+        rest = rest[1:]
+    rest = _clean_history(rest, prompt)
+    costs = [estimate_tokens(_message_text(m), ratio) + 2 for m in rest]
+    q_index = _turn_start(rest)
+    # Room the question gets even when the system text or memory would fill the prompt.
+    reserve = min(costs[q_index], profile.prompt_budget // 4) if q_index is not None else 0
+
     sys_text = _stable_system(prompt)
-    sys_text, sys_tok, sys_trim = _fit(sys_text, profile.prompt_budget)
+    sys_text, sys_tok, sys_trim = _fit(sys_text, profile.prompt_budget - reserve, ratio)
     messages.append(system(sys_text))
     receipt.sections.append(
         SectionSpend("system", sys_tok, True, "trimmed" if sys_trim else "")
     )
     used = sys_tok
     notes_text = _turn_notes(prompt, vision=False)
-    notes_tok = estimate_tokens(notes_text)
+    notes_tok = estimate_tokens(notes_text, ratio)
     used += notes_tok
 
     r_budget = (
@@ -203,69 +318,86 @@ def compile_prompt_messages(
         if retrieval_budget is not None
         else profile.retrieval_tokens
     )
-    r_budget = min(r_budget, max(0, profile.prompt_budget - used))
-    mem_parts = []
-    for h in hits:
-        mem_parts.append(
-            f"[mem id={h.id} source={h.source_id or '-'} score={h.score:.3f}]\n{h.text}"
-        )
+    r_budget = min(r_budget, max(0, profile.prompt_budget - used - reserve))
+
+    def memory_block(
+        chosen: list[VectorHit], budget: int, older: set[str]
+    ) -> tuple[str, int, bool]:
+        if not chosen:
+            return "", 0, False
+        lines = [_memory_line(h, older=h.id in older) for h in chosen]
+        return _fit("[Retrieved memory]\n" + "\n---\n".join(lines), budget, ratio)
+
+    # The history is chosen as if every hit were sent; hits it already shows are dropped after.
+    h_budget = (
+        history_budget
+        if history_budget is not None
+        else profile.recent_history_tokens
+    )
+    room = profile.prompt_budget - used - memory_block(hits, r_budget, {h.id for h in hits})[1]
+    h_budget = max(min(h_budget, room), reserve)
+    image_tokens = int(profile.image_tokens or 0)
+    image_extra = image_tokens if any(_question_attachments(m) for m in rest) else 0
+    text_budget = max(h_budget - image_extra, reserve)
+    step = int(getattr(profile, "history_step_tokens", 0) or 0) or max(
+        1, h_budget // 4
+    )
+    start = _stable_start(costs, text_budget, step)
+    cut = 0
+    if q_index is not None and (start is None or start > q_index):
+        # The history window would begin after this turn's question. Older turns go first,
+        # then tool results are cut; the question itself never leaves the prompt.
+        start = q_index
+        turn, turn_costs = rest[q_index:], costs[q_index:]
+        if sum(turn_costs) > text_budget:
+            turn, cut = _fit_turn(turn, turn_costs, text_budget, ratio)
+        kept = [_copy_message(m, _message_text(m)) for m in turn]
+        hist_tokens = sum(estimate_tokens(_message_text(m), ratio) + 2 for m in kept) + image_extra
+        at = 0
+    elif start is not None:
+        kept = [_copy_message(m, _message_text(m)) for m in rest[start:]]
+        hist_tokens = sum(costs[start:]) + image_extra
+        at = len(kept) if q_index is None else q_index - start
+    else:
+        kept, hist_tokens = _newest_first(rest, h_budget, image_tokens, ratio)
+        at = len(kept)
+    omitted = max(0, len(rest) - len(kept))
+    receipt.omitted_messages = omitted
+    used += hist_tokens
+
+    candidates = [*hits, *(spare_hits or [])]
+    visible = _visible_ids(candidates, kept)
+    receipt.skipped_memory.extend(
+        {"id": h.id, "reason": "in_history"} for h in hits if h.id in visible
+    )
+    fresh = [h for h in candidates if h.id not in visible][: len(hits)]
+    for h in fresh:
         receipt.retrieved.append(
             {
                 "id": h.id,
                 "source_id": h.source_id,
                 "score": h.score,
                 "chars": len(h.text),
+                **({"session": h.metadata["session"]} if (h.metadata or {}).get("session") else {}),
             }
         )
-    mem_text = ""
-    if mem_parts:
-        mem_text = "[Retrieved memory]\n" + "\n---\n".join(mem_parts)
-        mem_text, mem_tok, mem_trim = _fit(mem_text, r_budget)
-        if mem_text:
-            used += mem_tok
-            receipt.sections.append(
-                SectionSpend(
-                    "retrieval", mem_tok, True, "trimmed" if mem_trim else ""
-                )
-            )
-        else:
-            receipt.sections.append(SectionSpend("retrieval", 0, False, "no budget"))
-    else:
-        receipt.sections.append(SectionSpend("retrieval", 0, False, "no hits"))
-
-    h_budget = (
-        history_budget
-        if history_budget is not None
-        else profile.recent_history_tokens
+    # Spares can be longer than the hits they replace: only use what is really left.
+    mem_text, mem_tok, mem_trim = memory_block(
+        fresh,
+        min(r_budget, max(0, profile.prompt_budget - used)),
+        _older_ids(fresh, rest[len(rest) - len(kept) :][:at]),
     )
-    h_budget = min(h_budget, max(0, profile.prompt_budget - used))
-    rest = list(recent_messages)
-    if rest and rest[0].get("role") == "system":
-        rest = rest[1:]
-    rest = _clean_history(rest, prompt)
-    image_tokens = int(profile.image_tokens or 0)
-    image_extra = image_tokens if any(_question_attachments(m) for m in rest) else 0
-    costs = [estimate_tokens(_message_text(m)) + 2 for m in rest]
-    step = int(getattr(profile, "history_step_tokens", 0) or 0) or max(
-        1, h_budget // 4
-    )
-    start = _stable_start(costs, h_budget - image_extra, step)
-    if start is not None:
-        kept = [_copy_message(m, _message_text(m)) for m in rest[start:]]
-        hist_tokens = sum(costs[start:]) + image_extra
+    if mem_text:
+        used += mem_tok
+        section = SectionSpend("retrieval", mem_tok, True, "trimmed" if mem_trim else "")
+    elif fresh:
+        section = SectionSpend("retrieval", 0, False, "no budget")
     else:
-        kept, hist_tokens = _newest_first(rest, h_budget, image_tokens)
-    omitted = max(0, len(rest) - len(kept))
-    receipt.omitted_messages = omitted
-    used += hist_tokens
+        section = SectionSpend("retrieval", 0, False, "in history" if hits else "no hits")
+    receipt.sections.append(section)
 
     # The turn context goes right before this turn's question, so it is the
     # first thing that differs from the previous turn's prompt.
-    q_index = _turn_start(rest)
-    if q_index is None:
-        at = len(kept)
-    else:
-        at = max(0, q_index - omitted)
     context_at = 1 + at
     messages.extend(kept[:at])
     messages.append(
@@ -273,17 +405,20 @@ def compile_prompt_messages(
     )
     messages.extend(kept[at:])
 
-    question, context, dropped = choose_images(messages, hits)
+    sent = {h.id for h in fresh}
+    question, context, dropped = choose_images(
+        messages, [h for h in candidates if h.id in sent or h in hits]
+    )
     vision = question is not None or context is not None
     if vision:
         if hasattr(prompt, "turn_notes"):
             vision_notes = _turn_notes(prompt, vision=True)
-            used += estimate_tokens(vision_notes) - notes_tok
+            used += estimate_tokens(vision_notes, ratio) - notes_tok
             notes_text = vision_notes
-            notes_tok = estimate_tokens(vision_notes)
+            notes_tok = estimate_tokens(vision_notes, ratio)
         else:
             sys_text, sys_tok, sys_trim = _fit(
-                prompt.system(vision=True), profile.prompt_budget
+                prompt.system(vision=True), profile.prompt_budget, ratio
             )
             messages[0] = system(sys_text)
             used += sys_tok - receipt.sections[0].tokens
@@ -307,7 +442,7 @@ def compile_prompt_messages(
         for index, section in enumerate(receipt.sections):
             if section.name == "retrieval":
                 note = section.note
-                if note in ("", "no hits", "no budget"):
+                if note in ("", "no hits", "no budget", "in history"):
                     note = "image"
                 else:
                     note = f"{note} image"
@@ -319,6 +454,8 @@ def compile_prompt_messages(
                 )
                 break
     hist_note = f"omitted={omitted}" if omitted else ""
+    if cut:
+        hist_note = f"{hist_note} cut={cut}".strip()
     if dropped:
         names = ",".join(dropped)
         hist_note = f"{hist_note} dropped_images={names}".strip()
@@ -459,13 +596,13 @@ def choose_images(messages: list[dict], hits: list[VectorHit]):
     qid = question[1].get("id") if question else None
     retrieved = None
     for hit in hits or []:
-        att = _hit_image(hit)
-        if att is None or att.get("id") == qid:
+        found = _hit_image(hit)
+        if found is None or found.get("id") == qid:
             continue
         if retrieved is None:
-            retrieved = att
+            retrieved = found
         else:
-            dropped.append(att.get("filename") or "image")
+            dropped.append(found.get("filename") or "image")
     fresh = None
     if retrieved is not None:
         retrieved_name = _image_filename(retrieved)
@@ -473,6 +610,7 @@ def choose_images(messages: list[dict], hits: list[VectorHit]):
             name = _image_filename(att)
             if name and name == retrieved_name:
                 fresh = att
+    context: dict | None
     if fresh is not None:
         context = fresh
         name = _image_filename(fresh)
@@ -509,7 +647,7 @@ def _apply_images(messages, question, context, image_tokens: int, *, context_at=
     """
     q_index = question[0] if question else None
     q_att = question[1] if question else None
-    out = []
+    out: list[dict] = []
     retrieval_at = context_at
     for index, msg in enumerate(messages):
         content = msg.get("content") or ""

@@ -1,0 +1,83 @@
+{
+ "id": "long-briefing",
+ "description": "One message larger than the history budget, then questions about its parts.",
+ "tags": [
+  "oversized",
+  "recall"
+ ],
+ "turns": [
+  {
+   "user": [
+    "I will ask several questions about this briefing.\n\nMeeting briefing. The project code name is ORION-7. Dale spoke for the database team, which worries about SQL Server under load. ",
+    {
+     "repeat": "The architecture review covered producers, consumers and governance. Stakeholders discussed batch and streaming for analytics dashboards. Custom work for single clients makes every upgrade harder. ",
+     "times": 27
+    },
+    "Note: the outbox lives in the same SQL Server as the operational database. Extracted rows are sent to Azure Event Hubs. ",
+    {
+     "repeat": "The architecture review covered producers, consumers and governance. Stakeholders discussed batch and streaming for analytics dashboards. Custom work for single clients makes every upgrade harder. ",
+     "times": 14
+    },
+    "Late note: the major risk is that overlapping batch jobs take all SQL cores. Closing: Carlos is the liaison for requirements. End of briefing."
+   ]
+  },
+  {
+   "user": "What is the project code name in the briefing?",
+   "expect": {
+    "contains": [
+     "ORION-7"
+    ],
+    "source": "ORION-7"
+   }
+  },
+  {
+   "user": "Where does the outbox live?",
+   "expect": {
+    "contains": [
+     "SQL Server"
+    ],
+    "source": "outbox lives"
+   }
+  },
+  {
+   "user": "Which system receives the extracted rows?",
+   "expect": {
+    "contains": [
+     "Event Hubs"
+    ],
+    "source": "Event Hubs"
+   }
+  },
+  {
+   "user": "What is the major risk with the batch jobs?",
+   "expect": {
+    "contains": [
+     [
+      "overlap",
+      "overlapping"
+     ],
+     [
+      "core",
+      "cores"
+     ]
+    ],
+    "source": "overlapping"
+   }
+  },
+  {
+   "user": "Who is the liaison for requirements?",
+   "expect": {
+    "contains": [
+     "Carlos"
+    ],
+    "source": "Carlos"
+   }
+  },
+  {
+   "user": "What is the budget of the project?",
+   "expect": {
+    "unknown": true
+   }
+  }
+ ]
+}

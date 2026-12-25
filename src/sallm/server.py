@@ -77,6 +77,18 @@ def served_window(api_base: str, model: str, *, timeout: float = 2.0) -> int | N
     return window
 
 
+def scale_prompt(profile: ModelProfile, prompt_budget: int) -> ModelProfile:
+    """``profile`` with another prompt budget; history and retrieval change in proportion."""
+    scale = prompt_budget / profile.prompt_budget
+    return replace(
+        profile,
+        prompt_budget=prompt_budget,
+        recent_history_tokens=int(profile.recent_history_tokens * scale),
+        retrieval_tokens=int(profile.retrieval_tokens * scale),
+        history_step_tokens=int(profile.history_step_tokens * scale),
+    )
+
+
 def fit_to_window(profile: ModelProfile, window: int, spare: int = WINDOW_SPARE) -> ModelProfile:
     """Shrink the budgets so prompt + reply fit in ``window`` (never grows them).
 
@@ -90,15 +102,7 @@ def fit_to_window(profile: ModelProfile, window: int, spare: int = WINDOW_SPARE)
     output = min(profile.max_output_tokens, room // 2) if profile.max_output_tokens > room - room // 2 \
         else profile.max_output_tokens
     prompt = min(profile.prompt_budget, room - output)
-    scale = prompt / profile.prompt_budget
-    fitted = replace(
-        profile,
-        prompt_budget=prompt,
-        max_output_tokens=output,
-        recent_history_tokens=int(profile.recent_history_tokens * scale),
-        retrieval_tokens=int(profile.retrieval_tokens * scale),
-        history_step_tokens=int(profile.history_step_tokens * scale),
-    )
+    fitted = replace(scale_prompt(profile, prompt), max_output_tokens=output)
     logger.info(
         "budgets fitted to the server's %d-token window: prompt %d -> %d, reply %d -> %d",
         window, profile.prompt_budget, prompt, profile.max_output_tokens, output,

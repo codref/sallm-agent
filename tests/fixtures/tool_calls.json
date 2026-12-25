@@ -145,5 +145,71 @@
   ],
   "answer": "Saving.",
   "clean": true
+ },
+ {
+  "name": "gemma_token_with_command_line",
+  "text": "<|tool_call>call:browser_open --url https://example.org/a >",
+  "commands": [
+   [
+    "browser_open",
+    "--url",
+    "https://example.org/a"
+   ]
+  ],
+  "answer": ""
+ },
+ {
+  "name": "gemma_token_closed_by_fence",
+  "text": "Reading it.\n<|tool_call>call:browser_open --url https://example.org/a ```",
+  "commands": [
+   [
+    "browser_open",
+    "--url",
+    "https://example.org/a"
+   ]
+  ],
+  "answer": "Reading it."
+ },
+ {
+  "name": "gemma_native_arguments",
+  "text": "Let me see.<|tool_call>call:pulse_feed{pulse:<|\"|>3620 {b}<|\"|>,limit:10}<tool_call|><|tool_call>call:calc{expression:<|\"|>2 * 3<|\"|>}<tool_call|>",
+  "commands": [
+   [
+    "pulse_feed",
+    "--pulse",
+    "3620 {b}",
+    "--limit",
+    "10"
+   ],
+   [
+    "calc",
+    "--expression",
+    "2 * 3"
+   ]
+  ],
+  "answer": "Let me see."
+ },
+ {
+  "name": "gemma_native_no_arguments",
+  "text": "<|tool_call>call:pulse_feed{}<tool_call|>",
+  "commands": [
+   [
+    "pulse_feed"
+   ]
+  ],
+  "answer": ""
+ },
+ {
+  "name": "function_run_with_bare_lines",
+  "text": "<tool_call>\n<function=run>\npulse_mark --pulse 36 --read\n</function>\n</tool_call>",
+  "commands": [
+   [
+    "pulse_mark",
+    "--pulse",
+    "36",
+    "--read"
+   ]
+  ],
+  "answer": ""
  }
 ]

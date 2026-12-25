@@ -1,0 +1,65 @@
+{
+ "id": "collect-across-turns",
+ "description": "The answer is spread over several turns.",
+ "tags": [
+  "recall"
+ ],
+ "turns": [
+  {
+   "user": "For the trip I have already packed the tent."
+  },
+  {
+   "user": "What is a good way to keep matches dry? One sentence."
+  },
+  {
+   "user": "I also packed the camping stove now."
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "glass"
+    },
+    {
+     "passage": "canals"
+    }
+   ]
+  },
+  {
+   "user": "The water filter is packed too."
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "bees"
+    },
+    {
+     "passage": "paper"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Last one for now. Reply only with OK.\n\n",
+    {
+     "passage": "tides"
+    },
+    {
+     "passage": "maps"
+    }
+   ]
+  },
+  {
+   "user": "List everything I told you I have packed for the trip.",
+   "expect": {
+    "contains": [
+     "tent",
+     "stove",
+     "filter"
+    ],
+    "source": "tent"
+   }
+  }
+ ]
+}

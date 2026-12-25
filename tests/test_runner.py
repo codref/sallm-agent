@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 
+import pytest
+
 from sallm.tools import (
     builtin_tools,
     format_observations,
@@ -201,11 +203,8 @@ def test_module_argv_uses_python():
 
 def test_builtin_tools_none_and_unknown():
     assert builtin_tools("none") == {}
-    try:
+    with pytest.raises(ValueError, match="(?i)unknown"):
         builtin_tools("nope")
-        assert False, "expected ValueError"
-    except ValueError as exc:
-        assert "unknown" in str(exc).lower()
 
 
 def test_prepare_commands_rejects_same_name_with_different_bodies():

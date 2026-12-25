@@ -1,0 +1,76 @@
+{
+ "id": "pasted-code",
+ "description": "Details of code pasted earlier.",
+ "tags": [
+  "code",
+  "recall"
+ ],
+ "turns": [
+  {
+   "user": "Here is our worker module, I will ask about it later. Reply only with OK.\n\n```python\nimport time\n\nMAX_ATTEMPTS = 7\nBACKOFF_SECONDS = 1.35\nQUEUE_NAME = \"ingest-blue\"\n\n\nclass Worker:\n    def __init__(self, queue, store, clock=time.monotonic):\n        self.queue = queue\n        self.store = store\n        self.clock = clock\n        self.failed = []\n\n    def handle(self, job):\n        for attempt in range(1, MAX_ATTEMPTS + 1):\n            try:\n                self.store.write(job.key, job.payload)\n                return True\n            except ConnectionError:\n                time.sleep(BACKOFF_SECONDS * attempt)\n        self.failed.append(job.key)\n        return False\n\n    def drain(self):\n        \"\"\"Handle jobs until the queue is empty and return how many worked.\"\"\"\n        done = 0\n        while True:\n            job = self.queue.pop(QUEUE_NAME)\n            if job is None:\n                return done\n            if self.handle(job):\n                done += 1\n```"
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "glass"
+    },
+    {
+     "passage": "canals"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "bees"
+    },
+    {
+     "passage": "paper"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Last one for now. Reply only with OK.\n\n",
+    {
+     "passage": "tides"
+    },
+    {
+     "passage": "maps"
+    }
+   ]
+  },
+  {
+   "user": "In our worker module, how many attempts are made before a job counts as failed?",
+   "expect": {
+    "contains": [
+     [
+      "7",
+      "seven"
+     ]
+    ],
+    "source": "MAX_ATTEMPTS"
+   }
+  },
+  {
+   "user": "Which queue does the worker read from?",
+   "expect": {
+    "contains": [
+     "ingest-blue"
+    ],
+    "source": "ingest-blue"
+   }
+  },
+  {
+   "user": "Which exception makes the worker try again?",
+   "expect": {
+    "contains": [
+     "ConnectionError"
+    ],
+    "source": "ConnectionError"
+   }
+  }
+ ]
+}

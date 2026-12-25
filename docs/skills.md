@@ -47,8 +47,8 @@ Skill(
     description="…",           # shown to the controller for routing
     prompt="…",                # injected into the system prompt when active
     tools=None,                # None = all Agent tools; or ("calc", "echo")
-    max_steps=None,            # reserved: prefer Agent(max_steps=…) for now
-    budget_overrides={},       # reserved for profile/budget tuning
+    max_steps=None,            # None = the Agent's max_steps
+    budget_overrides={},       # e.g. {"retrieval_tokens": 1500, "think": True}
 )
 ```
 
@@ -58,8 +58,8 @@ Skill(
 | `description` | yes | Listed in the control prompt as `- name: description` |
 | `prompt` | yes | Prepended into system text while this skill is active |
 | `tools` | yes | Filters the tool registry for ReAct |
-| `max_steps` | not applied yet | Declared for future per-skill step caps |
-| `budget_overrides` | not applied yet | Declared for future per-skill token caps |
+| `max_steps` | yes | Tool steps allowed per turn while this skill is active |
+| `budget_overrides` | yes | `ModelProfile` fields that differ while this skill is active: `prompt_budget`, `recent_history_tokens`, `history_step_tokens`, `retrieval_tokens`, `max_output_tokens`, `think`, `temperature`. Any other key is an error |
 
 The registry always ensures **`converse`** exists (auto-registered if you omit it).
 
@@ -78,19 +78,21 @@ Stack operations come from the controller’s `action` field:
 | Action | Effect |
 |--------|--------|
 | `keep` | No stack change; still may update `goal` / `retrieval_query` |
-| `push` | Push a new frame if the named skill differs from the active one |
+| `push` | Go back to the named skill’s frame if it is on the stack, dropping the frames above it; otherwise add a frame. The stack holds at most 8 |
 | `replace` | Rewrite the **top** frame’s skill name |
 | `pop` | Remove the top frame if depth &gt; 0; root `converse` stays |
 
 Active skill = top of stack. Inspect in chat with `/stack`. Cleared sessions recreate root `converse`.
 
-Without durable state (`state_path=None`), there is no stack: behavior is the legacy full-transcript ReAct agent, effectively always “just chat + all tools you passed in.”
+Without durable state (`state_path=None`), there is no stack: the agent sends the full transcript and is effectively always “just chat + all tools you passed in.”
+
+A host that already knows the mode can skip the controller’s choice for one turn with `agent.ask(text, pin_skill="calc_only")`.
 
 ---
 
 ## How a skill is selected
 
-Each durable turn, **before** retrieval and ReAct:
+Each durable turn, **before** retrieval and ReAct. With only one skill to choose from (and no query rewriting) the controller is not called, and the goal stays empty:
 
 1. Controller sees: registered skill descriptions, current goal, active skill, user message.
 2. It must reply with JSON only, e.g.:

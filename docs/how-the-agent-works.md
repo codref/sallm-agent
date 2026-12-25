@@ -69,12 +69,12 @@ user message
 5. Persist answer               (SQLite)
     │
     ▼
-6. Extract + index              (facts → SQLite; chunks → Lance)
+6. Index + extract              (chunks → Lance; facts → SQLite and Lance)
 ```
 
 SQLite is canonical. LanceDB is a **rebuildable index**. If indexing crashes mid-way, unindexed rows are retried on resume.
 
-Without `--state-path`, the agent falls back to the older in-memory ReAct loop (full transcript + optional trim/summarize). The rest of this doc focuses on the durable path.
+Without `--state-path`, the agent keeps the transcript in memory only and sends all of it (optionally trimmed or summarized). The tool loop is the same. The rest of this doc focuses on the durable path.
 
 ---
 
@@ -87,7 +87,8 @@ On construction with `state_path` + `session_id`, the agent:
 - opens (or creates) the SQLite DB,
 - ensures a root skill frame (`converse`),
 - reconnects LanceDB beside the state file,
-- flushes any chunks that were saved but never indexed,
+- indexes any chunks that were saved but never indexed (if the embedder is down, the session still opens and they wait),
+- upgrades an older state file (see [CHANGELOG.md](../CHANGELOG.md)),
 - reloads the transcript into `agent.messages`.
 
 Reusing the same `--session` after restart continues the same goal, stack, and memory.
@@ -97,6 +98,8 @@ Reusing the same `--session` after restart continues the same goal, stack, and m
 The new user text is appended to SQLite **and** to the in-memory transcript. Nothing is summarized away yet. Durability comes first; the prompt view is shaped later.
 
 ### 2. Goal / skill control
+
+This step only runs when there is something to decide: more than one skill the controller may choose, query rewriting, or a pinned skill. With the default setup there is not, so the turn saves a model call and `result["goal"]` stays empty. `Agent(always_control=True)` runs it every time.
 
 A **small** completion asks Gemma for one JSON object, for example:
 
@@ -145,7 +148,18 @@ Query pipeline (stackable flags on `RetrievalConfig`):
 
 Documents in the index are stored **without** the instruction prefix.
 
-LanceDB returns top‑k hits (default 4). Each hit keeps `id`, text, score, and optional `source_id` (message id). Those hits become the retrieval section of the next prompt.
+The best hits (`top_k`, default 4) become the retrieval section of the next prompt. Each keeps `id`, text, score, and optional `source_id` (message id). Some candidates are left out and the next best take their place; the receipt lists them under `skipped_memory`:
+
+| Reason | Meaning |
+|--------|---------|
+| `low_similarity` | Too far from the query (`EmbeddingProfile.min_similarity`: 0.25 for qwen3-embedding:0.6b, not set for other models) |
+| `repeat` | A better hit already contains the same words. Also a fact whose words are all in the short message it came from |
+| `replaced` | A fact the user has since corrected |
+| `in_history` | The text is already visible in the recent history |
+
+Memory stands closer to the question than the conversation does, and small models tend to believe the nearer text. So a passage that is older than the conversation shown carries a line that says so, and that the conversation counts where they differ. A passage that a later fact corrects is followed by that fact instead.
+
+If retrieval fails, the turn goes on without memory and `result["warnings"]` says why.
 
 ### 3b. Write-time memory gate
 
@@ -153,11 +167,16 @@ After the answer, user text is chunked for indexing. With `--memory-gate` (defau
 
 ### 4. Budgeted prompt + ReAct
 
-The prompt is **not** “everything we ever said.” The compiler packs sections by priority until the profile budget is exhausted:
+The prompt is **not** “everything we ever said.” It has four parts, in this order:
 
-1. **System** — tool contract, active skill text, current goal  
-2. **Retrieval** — source-tagged memory hits  
-3. **Recent history** — newest complete turns first; older ones are omitted  
+1. **System** — tool contract and active skill text; the same on every turn  
+2. **Recent history** — the newest messages that fit; older ones are omitted  
+3. **Turn context** — source-tagged memory hits, the current goal, notes for this turn  
+4. **This turn** — the question and its tool steps so far  
+
+What changes between turns comes after the history, so a server with a prompt cache only has to read the new part.
+
+The question is always in the prompt. When this turn alone is too large, tool results are cut in the middle, older steps are dropped, and only a question that is itself oversized gets shortened. The receipt’s history note then says `cut=N`.
 
 Defaults for Gemma 4 (`ModelProfile`):
 
@@ -169,28 +188,32 @@ Defaults for Gemma 4 (`ModelProfile`):
 | Control max output | 256 |
 | Extract max output | 384 |
 
-Estimates use ~4 characters ≈ 1 token (`estimate_tokens`). Good enough for budgets; not a tokenizer.
+Token counts are estimated from the length of the text, starting at 4 characters per token. That fits English prose, but code, logs and numbers have two or three. The agent therefore compares each prompt with the count the server reports and uses the measured ratio from then on. The receipt shows the estimate (`total_tokens`), the server's count (`prompt_tokens`) and the ratio (`chars_per_token`).
+
+A skill can change these budgets while it is active, see [skills.md](skills.md).
 
 Then the usual ReAct loop runs:
 
 - Gemma may answer in plain text, or emit a ```run block for CLI tools,
-- tool results are appended (and persisted),
+- tool results are appended (and persisted), with very long output cut in the middle,
 - intermediate tool stdout keeps the loop going with nudges,
-- `max_steps` caps tool rounds.
+- `max_steps` caps tool rounds,
+- if the model thinks so long that no answer is left, the call is repeated once without thinking; an answer that stays empty is reported in `result["warnings"]`.
 
-Every main call updates `agent.last_prompt` and a **`ContextReceipt`**: section token spends, retrieved ids/scores, omitted message count, fallbacks. In chat: `/context`.
+Every main call updates `agent.last_prompt` and a **`ContextReceipt`**: section token spends, retrieved ids/scores, memory left out and why, omitted message count, fallbacks. In chat: `/context`.
 
 ### 5. Persist the answer
 
-The final assistant text is written to SQLite and to `agent.messages`. Metrics still distinguish transcript length (`context_messages`) from what was actually sent (`prompt_messages` / receipt totals).
+The final assistant text is written to SQLite and to `agent.messages` before any follow-up work, so a later failure cannot lose it. If the model call failed, a short note is stored in its place. Metrics still distinguish transcript length (`context_messages`) from what was actually sent (`prompt_messages` / receipt totals).
 
 ### 6. Extract and index
 
-After the answer:
+After the answer. Whatever fails here becomes a warning and is retried on a later turn:
 
 1. **Chunk** the latest user text through the memory gate (short questions may be skipped).  
 2. **Upsert** accepted chunks into LanceDB; mark rows indexed in SQLite.  
-3. **Extract** durable facts (small LLM call): only facts with valid `source_message_ids` are kept. Ungrounded inventions are dropped. Derived facts always pass the gate.
+3. **Extract** durable facts (small LLM call): only facts with valid `source_message_ids` are kept. Ungrounded inventions are dropped. Derived facts always pass the gate. Ollama models get a JSON schema for this reply; a reply that still cannot be read is a warning, and the turn is read again later. Each turn is read once; the messages before it are shown as context only.  
+4. **Compare** each new fact with the stored ones. The same fact again only adds a source. If the user’s own words change a stored fact, a short model call names the one that is out of date, and that one is no longer retrieved. The call is repeated until none is left, because the same fact is often stored in several wordings. If the agent later repeats the old value by mistake, it is not stored again; only the user can bring it back. A passage of the original message is still found, with a note that part of it is out of date.
 
 Derived facts never replace raw messages; they are extra searchable notes with provenance.
 
@@ -204,6 +227,8 @@ Extract is **deferred**: the turn enqueues a SQLite `PendingExtract` job and ret
 
 - **Miss-flush** — non-empty `retrieval_query`, zero hits, and pending jobs → drain the queue, re-retrieve **once**, then ReAct.
 - **Lazy drain** — otherwise, if jobs are still pending, drain them before ReAct so the backlog clears.
+
+Neighbouring turns are read together, up to three per call. A host can also call `agent.drain_extracts()` once it has delivered the answer. A job that fails is tried three times.
 
 Raw indexing stays eager either way. Use the Grafana **Extract / queue lens** (with `--metrics-port`) to decide:
 

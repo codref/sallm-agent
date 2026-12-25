@@ -6,12 +6,17 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from sallm import limits
+from sallm.limits import TurnLimit
 
 # Tools return this prefix when more rounds are required before a final answer.
 INTERMEDIATE_PREFIX = "[intermediate]"
@@ -49,6 +54,20 @@ _RUN_FUNCTION = "run"
 
 DEFAULT_TIMEOUT = 60
 
+# Commands of one step that run at the same time.
+MAX_PARALLEL = 8
+
+# What argparse, click and clap say when a value with spaces was not quoted. Small models read
+# that as "the tool is broken" and make up a result.
+_UNQUOTED_RE = re.compile(
+    r"unrecognized arguments|unexpected (?:extra )?argument|too many (?:positional )?arguments",
+    re.IGNORECASE,
+)
+UNQUOTED_HINT = "If a value has spaces, put it in quotes and run the tool again: --flag 'two words'"
+
+# After a tool is killed: how long to wait for the rest of its output.
+_KILL_GRACE = 1.0
+
 
 @dataclass
 class CliTool:
@@ -59,6 +78,13 @@ class CliTool:
     summary: str = ""
     # Seconds before the run is killed; None uses the caller's timeout (DEFAULT_TIMEOUT).
     timeout: float | None = None
+    # Longest output kept, in characters; longer output keeps its beginning and end.
+    # None uses the Agent's limit, 0 means no limit.
+    max_output_chars: int | None = None
+    # Extra environment variables on top of the inherited ones; a None value removes one.
+    env: dict[str, str | None] | None = None
+    # Working directory; None = the host's.
+    cwd: str | None = None
 
 
 @dataclass
@@ -73,6 +99,9 @@ class ToolResult:
     returncode: int = 0
     error: str | None = None  # set when the command never ran (unknown tool, etc.)
     elapsed_ms: float = 0.0  # wall time of the subprocess (0 when it never ran)
+    cut_chars: int = 0  # characters removed from stdout and stderr (see clip_result)
+    hint: str = ""  # added to the observation of a failed call
+    refused: bool = False  # the host's ``before_tool`` did not allow it
 
     @property
     def observation(self) -> str:
@@ -86,12 +115,41 @@ class ToolResult:
                 parts.append(out)
             if err:
                 parts.append(err)
+            if self.hint:
+                parts.append(self.hint)
             return "\n".join(parts)
         return out if out else (err or "")
 
     @property
     def intermediate(self) -> bool:
         return is_intermediate(self.observation)
+
+
+def clip_middle(text: str, limit: int, note: str = "") -> tuple[str, int]:
+    """*text* within *limit* characters, and how many were cut.
+
+    Keeps the beginning and the end: the end is where errors and totals are. *note* is added
+    to the mark that stands for the missing part.
+    """
+    text = text or ""
+    if limit <= 0 or len(text) <= limit:
+        return text, 0
+    marker = "\n… [{} characters cut" + note.replace("{", "{{").replace("}", "}}") + "] …\n"
+    room = limit - len(marker.format(len(text)))
+    if room < 2:
+        return text[:limit], len(text) - limit
+    head = (room * 3 + 4) // 5
+    tail = room - head
+    cut = len(text) - head - tail
+    return text[:head] + marker.format(cut) + text[len(text) - tail :], cut
+
+
+def clip_result(result: ToolResult, limit: int, note: str = "") -> ToolResult:
+    """Clip a result's stdout and stderr to *limit* characters each, in place."""
+    result.stdout, cut_out = clip_middle(result.stdout, limit, note)
+    result.stderr, cut_err = clip_middle(result.stderr, limit, note)
+    result.cut_chars += cut_out + cut_err
+    return result
 
 
 def is_intermediate(observation):
@@ -229,7 +287,8 @@ def _parse_json_call(body: str) -> list[list[str]]:
     for call in calls:
         if not isinstance(call, dict):
             continue
-        fn = call.get("function") if isinstance(call.get("function"), dict) else call
+        inner = call.get("function")
+        fn = inner if isinstance(inner, dict) else call
         name = fn.get("name") or ""
         args = fn.get("arguments", fn.get("parameters", {}))
         if isinstance(args, str):
@@ -414,47 +473,128 @@ def prepare_commands(text) -> PreparedRun:
         raise
 
 
+class _Running:
+    """Tool processes of one batch, so an interrupted turn can stop all of them."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen] = set()
+        self._stopped = False
+
+    def add(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.add(proc)
+            stopped = self._stopped
+        if stopped:
+            _kill_group(proc)
+
+    def discard(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            procs = list(self._procs)
+        for proc in procs:
+            _kill_group(proc)
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill a tool and everything it started (the tool leads its own process group)."""
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
+def _tool_env(tool: CliTool) -> dict[str, str] | None:
+    if not tool.env:
+        return None
+    env = dict(os.environ)
+    for key, value in tool.env.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = str(value)
+    return env
+
+
 def run_tool(
     tool: CliTool,
     extra_args=None,
     timeout=DEFAULT_TIMEOUT,
     command=None,
+    *,
+    _running: _Running | None = None,
 ) -> ToolResult:
-    """Run one CliTool as a subprocess with optional extra argv."""
+    """Run one CliTool as a subprocess with optional extra argv.
+
+    The tool gets no standard input, so it cannot read what the user types to the host.
+    It leads its own process group; a timeout kills the whole group. Output that is not
+    UTF-8 is decoded with replacement characters.
+    """
     extra_args = list(extra_args or [])
     full_argv = list(tool.argv) + extra_args
     display = list(command) if command is not None else [tool.name, *extra_args]
+    running = _running or _Running()
     started = time.perf_counter()
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             full_argv,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+            env=_tool_env(tool),
+            cwd=tool.cwd,
+            start_new_session=True,
         )
-        return ToolResult(
-            name=tool.name,
-            command=display,
-            stdout=proc.stdout or "",
-            stderr=proc.stderr or "",
-            returncode=proc.returncode,
-            elapsed_ms=(time.perf_counter() - started) * 1000,
-        )
-    except subprocess.TimeoutExpired:
-        return ToolResult(
-            name=tool.name,
-            command=display,
-            error=f"Error: tool '{tool.name}' timed out after {timeout}s",
-            returncode=-1,
-            elapsed_ms=(time.perf_counter() - started) * 1000,
-        )
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # ValueError: a null byte in an argument
         return ToolResult(
             name=tool.name,
             command=display,
             error=f"Error running tool '{tool.name}': {exc}",
             returncode=-1,
         )
+    running.add(proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        try:
+            proc.communicate(timeout=_KILL_GRACE)
+        except subprocess.TimeoutExpired:
+            # A process that left the group still holds the output pipe; do not wait for it.
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        return ToolResult(
+            name=tool.name,
+            command=display,
+            error=f"Error: tool '{tool.name}' timed out after {timeout:g}s",
+            returncode=-1,
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+        )
+    except BaseException:  # the host interrupted the turn (Ctrl-C)
+        _kill_group(proc)
+        proc.wait()
+        raise
+    finally:
+        running.discard(proc)
+    return ToolResult(
+        name=tool.name,
+        command=display,
+        stdout=stdout or "",
+        stderr=stderr or "",
+        returncode=proc.returncode,
+        elapsed_ms=(time.perf_counter() - started) * 1000,
+        hint=UNQUOTED_HINT if proc.returncode and _UNQUOTED_RE.search(stderr or "") else "",
+    )
 
 
 def help_text(tool: CliTool, timeout=DEFAULT_TIMEOUT) -> str:
@@ -464,7 +604,7 @@ def help_text(tool: CliTool, timeout=DEFAULT_TIMEOUT) -> str:
 
 
 def _run_one_command(
-    registry: dict[str, CliTool], argv: list[str], timeout
+    registry: dict[str, CliTool], argv: list[str], timeout, running: _Running, turn: TurnLimit
 ) -> ToolResult:
     if not argv:
         return ToolResult(name="", error="Error: empty command", returncode=-1)
@@ -482,7 +622,17 @@ def _run_one_command(
             error=f"Error: unknown tool '{name}'.{hint} Available: {available}",
             returncode=-1,
         )
-    return run_tool(tool, argv[1:], timeout=tool.timeout or timeout, command=argv)
+    if turn.cancelled or turn.remaining() == 0.0:  # it was waiting for a free worker
+        return ToolResult(
+            name=name, command=argv, error="Error: not run, the turn was stopped", returncode=-1
+        )
+    return run_tool(
+        tool,
+        argv[1:],
+        timeout=turn.cap(tool.timeout or timeout),
+        command=argv,
+        _running=running,
+    )
 
 
 def run_many(
@@ -490,20 +640,38 @@ def run_many(
     commands: list[list[str]],
     timeout=DEFAULT_TIMEOUT,
 ) -> list[ToolResult]:
-    """Run parsed commands; concurrent when there is more than one."""
+    """Run parsed commands; concurrent when there is more than one.
+
+    Inside a turn, tools get no more time than the turn has left, and cancelling it stops them.
+    """
     if not commands:
         return []
+    running = _Running()
+    turn = limits.current()
+    with turn.stopping(running.stop):
+        return _run_batch(registry, commands, timeout, running, turn)
+
+
+def _run_batch(registry, commands, timeout, running: _Running, turn: TurnLimit) -> list[ToolResult]:
     if len(commands) == 1:
-        return [_run_one_command(registry, commands[0], timeout)]
+        return [_run_one_command(registry, commands[0], timeout, running, turn)]
 
     results: list[ToolResult | None] = [None] * len(commands)
-    with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+    pool = ThreadPoolExecutor(max_workers=min(len(commands), MAX_PARALLEL))
+    try:
         futures = {
-            pool.submit(_run_one_command, registry, cmd, timeout): i
+            pool.submit(_run_one_command, registry, cmd, timeout, running, turn): i
             for i, cmd in enumerate(commands)
         }
         for fut in as_completed(futures):
             results[futures[fut]] = fut.result()
+    except BaseException:
+        # Interrupted: without this, leaving would wait for every tool to finish.
+        pool.shutdown(wait=False, cancel_futures=True)
+        running.stop()
+        raise
+    finally:
+        pool.shutdown(wait=True)
     return list(results)  # type: ignore[arg-type]
 
 

@@ -34,11 +34,18 @@ class VectorHit:
     session_id: str = ""
     source_id: str | None = None
     metadata: dict = field(default_factory=dict)
+    # Cosine similarity to the query vector, when the store knows it. ``score`` only ranks
+    # hits (its scale depends on the store and mode); this can be compared to a threshold.
+    similarity: float | None = None
 
 
 @runtime_checkable
 class VectorStore(Protocol):
-    """Synchronous vector index. Implementations: LanceDB, future pgvector, fakes."""
+    """Synchronous vector index. Implementations: LanceDB, future pgvector, fakes.
+
+    A store may also have ``delete(ids: list[str])``. Without it, forgetting one memory embeds
+    the session again.
+    """
 
     def upsert(self, records: list[VectorRecord]) -> None: ...
 

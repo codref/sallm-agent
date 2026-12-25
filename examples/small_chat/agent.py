@@ -15,7 +15,7 @@ Embeddings stay on the usual ``qwen3-embedding:0.6b``.
 
 How to run (from the repo root)
 -------------------------------
-    ollama pull qwen3.5:0.8b          # or whatever target_model you set
+    ollama pull gemma4:e2b-it-qat     # or whatever target_model you set
     ollama pull qwen3-embedding:0.6b
     # optional CPU-only tag:
     ollama create qwen3.5:0.8b-cpu -f examples/small_chat/Modelfile
@@ -25,8 +25,6 @@ How to run (from the repo root)
 
     # Interactive REPL — OTLP + Prometheus metrics are ON by default
     uv run python examples/small_chat/agent.py
-    uv run python examples/small_chat/agent.py --profile examples/small_chat/profile-cpu.json
-    uv run python examples/small_chat/agent.py --profile examples/small_chat/profile-gemma.json
     uv run python examples/small_chat/agent.py --script examples/small_chat/qa_script.txt
 
     # Vision (local Gemma 4). Drop a diagram with @path on a line.
@@ -40,12 +38,12 @@ Disable with --no-otlp and --metrics-port 0. Optional JSONL: --trace /tmp/small.
 Grafana: http://localhost:3000 → dashboard "sallm session" → session_id=small-chat-demo
 
     uv run sallm optimize --dataset examples/small_chat/opt_cases.jsonl \
-        --profile examples/small_chat/profile.json --task converse --evaluate-only
+        --profile examples/small_chat/profile-gemma4-e2b.json --task converse --evaluate-only
     uv run sallm optimize --dataset examples/small_chat/opt_cases.jsonl \
-        --profile examples/small_chat/profile.json --task converse \
+        --profile examples/small_chat/profile-gemma4-e2b.json --task converse \
         --budgets-only --out examples/small_chat/profile.budgets.json
     uv run sallm optimize --dataset examples/small_chat/opt_cases.jsonl \
-        --profile examples/small_chat/profile.json --task converse \
+        --profile examples/small_chat/profile-gemma4-e2b.json --task converse \
         --out examples/small_chat/profile.opt.json
 
 Slash commands: /help /clear /context /memory /quit
@@ -82,7 +80,7 @@ STATE_DIR = HERE / ".sallm"
 STATE_DB = STATE_DIR / "state.db"
 VECTOR_DIR = STATE_DIR / "vectors"
 DEFAULT_SESSION = "small-chat-demo"
-DEFAULT_PROFILE = HERE / "profile.json"
+DEFAULT_PROFILE = HERE / "profile-gemma4-e2b.json"
 DEFAULT_OTLP = "http://localhost:4318"
 DEFAULT_METRICS_PORT = 9464
 
@@ -132,7 +130,9 @@ def build_trace(
     )
     if metrics_port:
         metrics = SessionMetrics(tracer.session_id)
-        metrics.start_server(port=int(metrics_port))
+        # 0.0.0.0 lets the Prometheus of docker-compose.yml read it.
+        host = (os.environ.get("SALLM_METRICS_HOST") or "").strip() or "127.0.0.1"
+        metrics.start_server(host=host, port=int(metrics_port))
         tracer.metrics = metrics
     return tracer
 

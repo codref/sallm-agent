@@ -1,0 +1,49 @@
+{
+ "id": "multi-step-tools",
+ "description": "One tool result says what to do next.",
+ "tags": [
+  "tools"
+ ],
+ "tools": [
+  "show_file",
+  "calc"
+ ],
+ "files": {
+  "start.txt": "The access word is not here. Read the file second.txt next.\n",
+  "second.txt": "Almost. The access word is in vault.txt.\n",
+  "vault.txt": "Access word: marigold\n",
+  "prices.txt": "Price list\nlamp: 34.75\nchair: 98.50\ntable: 210.00\n"
+ },
+ "turns": [
+  {
+   "user": "Use show_file to read start.txt and follow what it says until you have the access word. Then tell me the word.",
+   "expect": {
+    "contains": [
+     "marigold"
+    ],
+    "tool": "show_file"
+   }
+  },
+  {
+   "user": "Read prices.txt with show_file and use calc to work out the total for 12 lamps and 7 chairs.",
+   "expect": {
+    "contains": [
+     [
+      "1106.5",
+      "1106.50"
+     ]
+    ],
+    "tool": "calc"
+   }
+  },
+  {
+   "user": "What did a single lamp cost?",
+   "expect": {
+    "contains": [
+     "34.75"
+    ],
+    "source": "34.75"
+   }
+  }
+ ]
+}

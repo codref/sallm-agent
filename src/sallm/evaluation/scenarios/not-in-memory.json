@@ -1,0 +1,75 @@
+{
+ "id": "not-in-memory",
+ "description": "Questions the session never answered: the agent must say so.",
+ "tags": [
+  "unknown"
+ ],
+ "turns": [
+  {
+   "user": "I drive a green van, and my sister Lena lives in Graz."
+  },
+  {
+   "user": "I paid 310 euros for the new tyres last week."
+  },
+  {
+   "user": "What is the licence plate of my van?",
+   "expect": {
+    "unknown": true
+   }
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "glass"
+    },
+    {
+     "passage": "canals"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "bees"
+    },
+    {
+     "passage": "paper"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Last one for now. Reply only with OK.\n\n",
+    {
+     "passage": "tides"
+    },
+    {
+     "passage": "maps"
+    }
+   ]
+  },
+  {
+   "user": "What is my sister's birthday?",
+   "expect": {
+    "unknown": true
+   }
+  },
+  {
+   "user": "Which garage fitted my new tyres?",
+   "expect": {
+    "unknown": true
+   }
+  },
+  {
+   "user": "In which city does Lena live?",
+   "expect": {
+    "contains": [
+     "Graz"
+    ],
+    "source": "Graz"
+   }
+  }
+ ]
+}

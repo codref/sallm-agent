@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .state.folders import session_folder
+
 _MENTION = re.compile(r"(?<!\S)@(context:)?(\S+)")
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -84,7 +86,7 @@ def copy_image(state_dir: Path, session_id: str, mention: ImageMention) -> tuple
     data = mention.path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     suffix = mention.path.suffix.lower() or ".png"
-    dest = state_dir / "media" / session_id / f"{digest}{suffix}"
+    dest = session_folder(state_dir, "media", session_id) / f"{digest}{suffix}"
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not dest.exists():
         dest.write_bytes(data)

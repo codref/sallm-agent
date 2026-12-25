@@ -16,7 +16,7 @@ import json
 
 FENCE = "```"
 
-RUN_TOOL = {
+RUN_TOOL: dict = {
     "type": "function",
     "function": {
         "name": "run",

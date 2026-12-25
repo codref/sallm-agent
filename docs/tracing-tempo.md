@@ -25,22 +25,24 @@ docker compose up -d
 
 ## Run the agent
 
+The metrics are served to this computer only. The Prometheus of `docker-compose.yml` runs in a container and cannot reach them there, so the commands below use `--metrics-host 0.0.0.0`. That opens the port to your network: everybody there can read the token counts and session names. On Linux, `--metrics-host 172.17.0.1` (Docker's own network) is enough.
+
 ```bash
 # traces + Prometheus metrics (default scrape port 9464)
-uv run sallm chat --otlp http://localhost:4318 --metrics-port 9464
+uv run sallm chat --otlp http://localhost:4318 --metrics-port 9464 --metrics-host 0.0.0.0
 
 # durable session (stack + retrieval visible in the dashboard)
 uv run sallm chat \
-  --otlp http://localhost:4318 --metrics-port 9464 \
+  --otlp http://localhost:4318 --metrics-port 9464 --metrics-host 0.0.0.0 \
   --state-path .sallm/state.db --vector-path .sallm/vectors \
   --session demo1
 
 # examples (OTLP + metrics ON by default — same ports)
-uv run python examples/small_chat/agent.py --script examples/small_chat/qa_script.txt
+SALLM_METRICS_HOST=0.0.0.0 uv run python examples/small_chat/agent.py --script examples/small_chat/qa_script.txt
 # Grafana session_id = small-chat-demo (or --session …)
 
 # debug span payloads (truncated per message/field)
-uv run sallm chat --otlp http://localhost:4318 --metrics-port 9464 --trace-debug
+uv run sallm chat --otlp http://localhost:4318 --metrics-port 9464 --metrics-host 0.0.0.0 --trace-debug
 ```
 
 On startup the CLI prints `session=<name-or-hex>` and `metrics=:9464/metrics`.
@@ -155,7 +157,8 @@ Open an `ask` span in Explore to read attributes:
 - `sallm.receipt.*_tokens`, `sallm.receipt.budget`
 - `sallm.control.action` / `sallm.control.skill`
 
-Child spans under each turn: `control`, `chat` (ReAct), `extract`, `tool <name>`.
+Child spans under each turn: `control`, `chat` (ReAct), `extract`, `correction` (is a stored fact out of date?), `tool <name>`, and `warning <stage>` for parts that failed without stopping the turn.
+Failed tools, warnings and failed turns have the span status **error**. Spans are sent from a background thread, so a slow collector never delays a turn; when the process ends, unsent spans get up to 5 s.
 Standalone root span: `remember` (meaning-first ingest outside ask).
 
 PromQL examples:
@@ -197,7 +200,7 @@ from sallm.prom import SessionMetrics
 from sallm.trace import Tracer, jsonl_sink
 
 metrics = SessionMetrics(session_id="demo")
-metrics.start_server(port=9464)
+metrics.start_server(port=9464)  # host="0.0.0.0" for Prometheus in a container
 trace = Tracer(jsonl_sink("/tmp/sallm.jsonl"), metrics=metrics)
 ```
 

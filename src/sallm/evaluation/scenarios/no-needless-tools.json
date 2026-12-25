@@ -1,0 +1,49 @@
+{
+ "id": "no-needless-tools",
+ "description": "Small talk and general knowledge need no tool.",
+ "tags": [
+  "tools"
+ ],
+ "tools": [
+  "calc",
+  "echo"
+ ],
+ "turns": [
+  {
+   "user": "Hi, how are you?",
+   "expect": {
+    "no_tool": true
+   }
+  },
+  {
+   "user": "What is the capital of Portugal?",
+   "expect": {
+    "contains": [
+     [
+      "Lisbon",
+      "Lisboa"
+     ]
+    ],
+    "no_tool": true
+   }
+  },
+  {
+   "user": "What is 4821 times 379? Use the calc tool.",
+   "expect": {
+    "contains": [
+     "1827159"
+    ],
+    "tool": "calc"
+   }
+  },
+  {
+   "user": "Thanks! Which number did you just get?",
+   "expect": {
+    "contains": [
+     "1827159"
+    ],
+    "no_tool": true
+   }
+  }
+ ]
+}

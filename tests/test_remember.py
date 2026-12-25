@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from sallm import Agent
 from sallm.control import INGEST_INSTRUCTION, MemoryExtractor
 from sallm.models import resolve_model_profile
@@ -41,11 +43,8 @@ def _agent(tmp_path, session_id="rem1", **kwargs):
 
 def test_remember_requires_durable_state():
     agent = Agent(tools={})
-    try:
+    with pytest.raises(RuntimeError, match="state_path"):
         agent.remember("docker login")
-        assert False, "expected RuntimeError"
-    except RuntimeError as exc:
-        assert "state_path" in str(exc)
 
 
 def test_remember_indexes_facts_not_chat_history(tmp_path):

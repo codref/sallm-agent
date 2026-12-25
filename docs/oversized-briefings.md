@@ -36,7 +36,7 @@ A David-style transcript is often **~13k tokens** in one line. That is already ~
 
 ## How history assembly drops the briefing
 
-`compile_prompt_messages` walks messages **newest → oldest** and stops when the next message would exceed the history budget (`sallm/receipt.py`):
+`compile_prompt_messages` (`sallm/receipt.py`) keeps the newest messages whose total fits the history budget:
 
 ```text
 … older … | [HUGE BRIEFING] | "ready" | Q1 | A1 | Q2 | A2 | … | Qn   (newest)
@@ -45,8 +45,8 @@ A David-style transcript is often **~13k tokens** in one line. That is already ~
 ```
 
 - Recent short Q/A lines fit first.
-- When the walker reaches the huge briefing, `hist_tokens + briefing > budget` and **`kept` is already non-empty** → it **breaks**.
-- The briefing is **omitted entirely** (not truncated into history). Truncation of an oversized message only happens when it is the **sole** candidate (`kept` empty).
+- The huge briefing does not fit beside them, so the window starts after it.
+- The briefing is then **omitted entirely**, not shortened. Only messages of the **current** turn are shortened: while the briefing itself is the question, the model sees its beginning and its end.
 
 `ContextReceipt` then shows:
 
@@ -158,7 +158,7 @@ oversized briefing turn
         │
         └─────────────► prompt history?
                               │
-                              ├─ alone & > 1800 tok → truncated once, then gone
+                              ├─ on its own turn → middle cut out, then gone
                               └─ after any newer Q/A → omitted (break); rely on retrieval ≤ 800 tok
 ```
 

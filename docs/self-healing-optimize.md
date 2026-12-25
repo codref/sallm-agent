@@ -135,7 +135,7 @@ After a heal: write `--out` (or `--in-place` only when the app owns that path), 
 | Class | Examples | How to keep “optimal” |
 |-------|----------|------------------------|
 | **Generation knobs** (offline-searchable today) | `temperature`, `max_output_tokens`, `control_max_tokens`, `extract_max_tokens`, `think` | `--search-budgets` / `--budgets-only` on the same case feed. |
-| **Window / context knobs** (not offline-scored today) | `prompt_budget`, `recent_history_tokens`, `retrieval_tokens` | Measure via `ContextReceipt` and full-turn chat; out of scope for the current optimize grid unless a later full-agent eval is added. |
+| **Window / context knobs** (not offline-scored today) | `prompt_budget`, `recent_history_tokens`, `retrieval_tokens` | Measure via `ContextReceipt` and full-turn chat; out of scope for the current optimize grid unless a later full-agent eval is added. `sallm eval` now measures full turns, see [evaluate.md](evaluate.md). |
 
 “Always optimal” means **optimal on the current feed fingerprint**, not on all future traffic. The feed must track real regressions.
 

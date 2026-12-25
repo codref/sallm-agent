@@ -10,7 +10,7 @@ from sallm.turn import strip_tool_fences
 
 CASES = json.loads((Path(__file__).parent / "fixtures" / "tool_calls.json").read_text())
 TOOLS = ["browser_open", "browser_close", "pulse_mark", "pulse_feed", "calc", "phone_places", "note_write"]
-MARKUP = ("<tool_call>", "</tool_call>", "<function=", "</function>", "```run")
+MARKUP = ("<tool_call>", "</tool_call>", "<function=", "</function>", "```run", "<|", "|>")
 
 
 @pytest.mark.parametrize("case", CASES, ids=[c["name"] for c in CASES])
@@ -31,6 +31,16 @@ def test_corpus(case):
 def test_unknown_tool_suggestions():
     reading = read_calls("```run\nbrowser_opn --url x\n```", TOOLS)
     assert reading.unknown == [("browser_opn", ["browser_open", "browser_close"])]
+
+
+def test_gemma_tokens_that_hold_no_call():
+    for text in ("<|tool_call>", "<|tool_call>call:calc{expression:<|\"|>2*"):
+        reading = read_calls(text, TOOLS)
+        assert reading.commands == [] and reading.answer == "" and reading.repaired
+    # A payload and ordinary text with similar signs stay as they are.
+    payload = "```file n\n<|tool_call>call:calc{}\n```"
+    assert read_calls(payload).prose == payload and not read_calls(payload).has_markup
+    assert read_calls("a <| b |> c").answer == "a <| b |> c"
 
 
 # ── Turn loop and history ─────────────────────────────────────────────────

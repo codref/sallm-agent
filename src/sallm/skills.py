@@ -2,7 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+
+from .models import ModelProfile, coerce_think
+
+#: What ``Skill.budget_overrides`` can change while the skill is active.
+SKILL_BUDGETS = frozenset(
+    {
+        "prompt_budget",
+        "recent_history_tokens",
+        "history_step_tokens",
+        "retrieval_tokens",
+        "max_output_tokens",
+        "think",
+        "temperature",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -13,11 +28,32 @@ class Skill:
     description: str
     prompt: str = ""
     tools: tuple[str, ...] | None = None  # None = all registered tools
+    # Tool steps allowed in one turn; None = the Agent's ``max_steps``.
     max_steps: int | None = None
+    # ModelProfile fields that differ while this skill is active (see SKILL_BUDGETS).
     budget_overrides: dict = field(default_factory=dict)
     # False = never offered to the controller; reachable only by pinning
     # (``Agent.ask(pin_skill=...)``, e.g. a host slash command).
     auto_select: bool = True
+
+    def __post_init__(self):
+        unknown = set(self.budget_overrides) - SKILL_BUDGETS
+        if unknown:
+            raise ValueError(
+                f"skill {self.name!r}: cannot override {', '.join(sorted(unknown))}; "
+                f"choose from {', '.join(sorted(SKILL_BUDGETS))}"
+            )
+        if self.max_steps is not None and int(self.max_steps) < 1:
+            raise ValueError(f"skill {self.name!r}: max_steps must be at least 1")
+
+    def apply_budgets(self, profile: ModelProfile) -> ModelProfile:
+        """``profile`` with this skill's overrides."""
+        if not self.budget_overrides:
+            return profile
+        values = dict(self.budget_overrides)
+        if "think" in values:
+            values["think"] = coerce_think(values["think"])
+        return replace(profile, **values)
 
 
 @dataclass(frozen=True)
@@ -68,6 +104,10 @@ class SkillRegistry:
 
     def names(self) -> list[str]:
         return sorted(self._skills)
+
+    def selectable(self) -> list[str]:
+        """Names the controller may choose."""
+        return [name for name in self.names() if self._skills[name].auto_select]
 
     def descriptions(self) -> str:
         lines = []

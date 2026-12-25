@@ -583,8 +583,12 @@ class SessionMetrics:
             lines.extend(self._llm_total.render_lines("sallm_llm_total_tokens", slab))
         return "\n".join(lines) + "\n"
 
-    def start_server(self, host="0.0.0.0", port=9464):
-        """Serve Prometheus text on /metrics (daemon thread)."""
+    def start_server(self, host="127.0.0.1", port=9464):
+        """Serve Prometheus text on /metrics (daemon thread).
+
+        Only this computer can read it. ``host="0.0.0.0"`` opens it to the network, which
+        Prometheus in a container needs.
+        """
         if self._httpd is not None:
             return self._httpd.server_address
         metrics = self

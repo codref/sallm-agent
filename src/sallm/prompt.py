@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 from dataclasses import fields, replace
 from pathlib import Path
+from typing import Any
 
 from sallm.models import ModelProfile, coerce_think, think_on
+
+# Opening line of SYSTEM; a host replaces it with ``Agent(identity=...)``.
+DEFAULT_IDENTITY = "You are a helpful assistant."
 
 SYSTEM = """You are a helpful assistant.
 
@@ -82,6 +86,16 @@ MALFORMED_TOOL_DETAIL = "Your reply had {what}, but no command line I could run.
 # The history keeps this in place of a reply whose tool call could not be read.
 UNREADABLE_CALL_TEXT = "(tool call could not be read)"
 
+# The history keeps this in place of an answer when a turn failed, so the next question does
+# not follow this one directly.
+FAILED_TURN_TEXT = "(This turn failed before I could answer.)"
+
+# The same for a turn that was cancelled or ran out of time.
+STOPPED_TURN_TEXT = "(This turn was stopped before I could answer.)"
+
+# Stands in the history for an answer that came back empty.
+EMPTY_ANSWER_TEXT = "(I gave no answer to this.)"
+
 # Final answer when a reply was still only tool markup after the nudge.
 MALFORMED_TOOL_ANSWER = (
     "I tried to call a tool but the call was malformed. Ask again and I will retry."
@@ -126,6 +140,11 @@ HARD_LIMIT_NUDGE = (
     "Step limit reached ({steps} tool steps). No more tools will run. "
     "Reply to the user in short plain text: what you did, what is still "
     "left, and what you need from them. Do not emit ```run or ```file blocks."
+)
+
+TOOL_REFUSED_ERROR = (
+    "Error: not run. This call was not allowed{reason}. Do not try it again or look for a way "
+    "around it. Go on without it, or tell the user what you wanted to run and why."
 )
 
 REPEAT_FAILURE_ERROR = (
@@ -204,7 +223,7 @@ class CompiledProfile:
             "extra_headers",
             "version",
         }
-        updates = {}
+        updates: dict[str, Any] = {}
         for key, value in (self.budgets or {}).items():
             if key not in allowed or value is None:
                 continue
@@ -213,11 +232,11 @@ class CompiledProfile:
             elif key == "think_hint":
                 text = str(value).strip()
                 updates[key] = text or None
-            elif key == "temperature":
+            elif key in ("temperature", "request_timeout", "chars_per_token"):
                 updates[key] = float(value)
-            elif key == "native_run_tool":
+            elif key in ("native_run_tool", "json_schema"):
                 if not isinstance(value, bool):
-                    raise ValueError("budgets.native_run_tool must be true or false")
+                    raise ValueError(f"budgets.{key} must be true or false")
                 updates[key] = value
             elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 updates[key] = int(value)
@@ -242,6 +261,7 @@ class Prompt:
     MALFORMED_TOOL_DETAIL = MALFORMED_TOOL_DETAIL
     UNREADABLE_CALL_TEXT = UNREADABLE_CALL_TEXT
     REPEAT_FAILURE_ERROR = REPEAT_FAILURE_ERROR
+    TOOL_REFUSED_ERROR = TOOL_REFUSED_ERROR
     RESULTS_PREFIX = RESULTS_PREFIX
     REMAINING_NUDGE = REMAINING_NUDGE
     SOFT_LIMIT_NUDGE = SOFT_LIMIT_NUDGE
@@ -258,6 +278,8 @@ class Prompt:
         compiled: CompiledProfile | None = None,
         think=None,
         think_hint: str | None = None,
+        identity: str | None = None,
+        notes: str | None = None,
     ):
         self.tools_text = tools_text or "(none)"
         self.multi_step = multi_step
@@ -267,6 +289,8 @@ class Prompt:
         self.compiled = compiled
         self.think = think
         self.think_hint = (think_hint or "").strip() or None
+        self.identity = (identity or "").strip() or None
+        self.notes = (notes or "").strip() or None
 
     def policy(self) -> str:
         return self.MULTI_STEP_ON if self.multi_step else self.MULTI_STEP_OFF
@@ -275,7 +299,7 @@ class Prompt:
         """Full system text.
 
         ``include_turn=False`` leaves out the parts that change from turn to
-        turn (the goal and the vision instruction), so the system message stays
+        turn (the goal, host notes and the vision instruction), so the system message stays
         byte-identical across a session and the server can reuse its KV cache.
         Those parts then go in ``turn_notes()``, placed after the history.
         """
@@ -296,12 +320,18 @@ class Prompt:
             multi_step_policy=self.policy(),
         )
         parts = []
+        if self.identity:
+            # Who the agent is comes first and replaces the stock opening line.
+            parts.append(self.identity)
+            base = base.removeprefix(DEFAULT_IDENTITY).lstrip()
         if self.extra:
             parts.append(self.extra.rstrip())
         if self.skill_prompt:
             parts.append(self.skill_prompt)
         if self.goal and include_turn:
             parts.append(f"Current goal: {self.goal}")
+        if self.notes and include_turn:
+            parts.append(self.notes)
         parts.append(base)
         # Converse last so the compiled instruction is what the student sees
         # after the generic "skip tools if you already know" SYSTEM block.
@@ -320,6 +350,8 @@ class Prompt:
         parts = []
         if self.goal:
             parts.append(f"Current goal: {self.goal}")
+        if self.notes:
+            parts.append(self.notes)
         if vision:
             parts.append(vision_instruction(self.compiled))
         if not parts:
@@ -328,6 +360,7 @@ class Prompt:
 
     def as_dict(self) -> dict:
         return {
+            "identity": self.identity,
             "extra": self.extra,
             "multi_step": self.multi_step,
             "policy": self.policy(),

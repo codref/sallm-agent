@@ -1,0 +1,72 @@
+{
+ "id": "reopened-session",
+ "description": "The session is closed and opened again.",
+ "tags": [
+  "recall"
+ ],
+ "turns": [
+  {
+   "user": "I am allergic to walnuts, and my doctor is Dr. Okafor."
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "glass"
+    },
+    {
+     "passage": "canals"
+    }
+   ]
+  },
+  {
+   "reopen": true
+  },
+  {
+   "user": [
+    "Here is something I am reading. Reply only with OK.\n\n",
+    {
+     "passage": "bees"
+    },
+    {
+     "passage": "paper"
+    }
+   ]
+  },
+  {
+   "user": [
+    "Last one for now. Reply only with OK.\n\n",
+    {
+     "passage": "tides"
+    },
+    {
+     "passage": "maps"
+    }
+   ]
+  },
+  {
+   "reopen": true
+  },
+  {
+   "user": "What am I allergic to?",
+   "expect": {
+    "contains": [
+     [
+      "walnut",
+      "walnuts"
+     ]
+    ],
+    "source": "walnuts"
+   }
+  },
+  {
+   "user": "Who is my doctor?",
+   "expect": {
+    "contains": [
+     "Okafor"
+    ],
+    "source": "Okafor"
+   }
+  }
+ ]
+}

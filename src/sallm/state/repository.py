@@ -8,7 +8,14 @@ from pathlib import Path
 
 from peewee import SqliteDatabase
 
+from .migrations import migrate
 from .models import SCHEMA_VERSION, build_models
+
+#: Deepest skill stack. A push beyond it replaces the top frame.
+MAX_STACK_DEPTH = 8
+
+#: Failed tries before a pending extraction is given up.
+MAX_EXTRACT_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -34,6 +41,30 @@ class StoredChunk:
     source_message_id: int | None
     kind: str
     indexed: bool
+
+
+@dataclass(frozen=True)
+class StoredFact:
+    id: int
+    text: str
+    source_message_ids: list[int]
+    replaced_by: int | None = None
+    session_id: str = ""  # where it is stored
+    origin: str = ""  # the session it comes from
+    created_at: float = 0.0
+
+
+@dataclass(frozen=True)
+class SessionInfo:
+    """One stored session, as :func:`sallm.list_sessions` reports it."""
+
+    id: str
+    created_at: float
+    updated_at: float
+    messages: int
+    facts: int
+    goal: str = ""
+    shared: bool = False  # not a conversation but the facts of a shared memory
 
 
 @dataclass(frozen=True)
@@ -67,6 +98,21 @@ class PendingExtractJob:
     created_at: float
 
 
+def _split_ids(text: str | None) -> list[int]:
+    return [int(part) for part in (text or "").split(",") if part.strip().isdigit()]
+
+
+def _join_ids(ids) -> str:
+    return ",".join(str(i) for i in ids)
+
+
+#: Sessions with this prefix hold the facts of ``Agent(shared_memory=...)``.
+SHARED_PREFIX = "shared:"
+
+#: Replaces the text of messages erased by ``Agent.forget_memory(erase_messages=True)``.
+ERASED_TEXT = "(removed)"
+
+
 class SessionRepository:
     """SQLite-backed session store. One repository owns one database file."""
 
@@ -94,10 +140,8 @@ class SessionRepository:
         if ver == SCHEMA_VERSION:
             return
         if 1 <= ver < SCHEMA_VERSION:
-            # New tables are created above; bump the marker.
-            self.m.SchemaMeta.update(value=str(SCHEMA_VERSION)).where(
-                self.m.SchemaMeta.key == "version"
-            ).execute()
+            # New tables are created above; migrations add columns and bump the marker.
+            migrate(self.db, self.m, ver, SCHEMA_VERSION)
             return
         raise RuntimeError(
             f"unsupported state schema {row.value}; expected {SCHEMA_VERSION}"
@@ -204,6 +248,26 @@ class SessionRepository:
             )
             self.touch(session_id)
 
+    def enter_skill(self, session_id: str, skill: str):
+        """Make ``skill`` active: go back to its frame if it is on the stack, else push it.
+
+        Switching back and forth between skills therefore never grows the stack.
+        """
+        with self.db.atomic():
+            frames = self.stack(session_id)
+            for frame in reversed(frames):
+                if frame.skill == skill:
+                    self.m.SkillFrame.delete().where(
+                        (self.m.SkillFrame.session == session_id)
+                        & (self.m.SkillFrame.depth > frame.depth)
+                    ).execute()
+                    self.touch(session_id)
+                    return
+            if len(frames) >= MAX_STACK_DEPTH:
+                self.replace_skill(session_id, skill)
+            else:
+                self.push_skill(session_id, skill)
+
     def pop_skill(self, session_id: str) -> str | None:
         """Pop top frame if depth > 0; never remove the root converse frame."""
         with self.db.atomic():
@@ -276,6 +340,10 @@ class SessionRepository:
     def mark_indexed(self, chunk_id: str):
         self.m.MemoryChunk.update(indexed=True).where(self.m.MemoryChunk.id == chunk_id).execute()
 
+    def mark_unindexed(self, session_id: str):
+        chunk = self.m.MemoryChunk
+        chunk.update(indexed=False).where(chunk.session == session_id).execute()
+
     def unindexed_chunks(self, session_id: str) -> list[StoredChunk]:
         q = self.m.MemoryChunk.select().where(
             (self.m.MemoryChunk.session == session_id) & (self.m.MemoryChunk.indexed == False)  # noqa: E712
@@ -309,27 +377,153 @@ class SessionRepository:
         session_id: str,
         text: str,
         source_message_ids: list[int],
-    ):
+        *,
+        origin: str | None = None,
+    ) -> StoredFact | None:
         if not (text or "").strip():
-            return
-        ids = ",".join(str(i) for i in source_message_ids)
-        self.m.DerivedMemory.create(
+            return None
+        row = self.m.DerivedMemory.create(
             session=session_id,
             text=text.strip(),
-            source_message_ids=ids,
+            source_message_ids=_join_ids(source_message_ids),
             created_at=time.time(),
+            origin=origin if origin != session_id else None,
+        )
+        return self._stored_fact(row)
+
+    @staticmethod
+    def _stored_fact(row) -> StoredFact:
+        return StoredFact(
+            id=row.id,
+            text=row.text,
+            source_message_ids=_split_ids(row.source_message_ids),
+            replaced_by=row.replaced_by,
+            session_id=row.session_id,
+            origin=row.origin or row.session_id,
+            created_at=row.created_at,
         )
 
+    def list_facts(self, session_id: str, *, include_replaced: bool = False) -> list[StoredFact]:
+        """Facts of a session, oldest first; current ones only unless asked otherwise."""
+        fact = self.m.DerivedMemory
+        q = fact.select().where(fact.session == session_id).order_by(fact.id)
+        if not include_replaced:
+            q = q.where(fact.replaced_by.is_null())
+        return [self._stored_fact(row) for row in q]
+
+    def get_fact(self, fact_id: int) -> StoredFact | None:
+        row = self.m.DerivedMemory.get_or_none(self.m.DerivedMemory.id == fact_id)
+        return self._stored_fact(row) if row is not None else None
+
+    def delete_facts(self, fact_ids: list[int]) -> int:
+        fact = self.m.DerivedMemory
+        return fact.delete().where(fact.id.in_(list(fact_ids))).execute()
+
+    def chunks_of_messages(self, message_ids: list[int]) -> dict[str, list[str]]:
+        """Ids of the chunks cut from these messages, by session; facts are left out."""
+        chunk = self.m.MemoryChunk
+        q = chunk.select().where(
+            chunk.source_message_id.in_(list(message_ids)) & chunk.kind.not_in(["derived", "fact"])
+        )
+        found: dict[str, list[str]] = {}
+        for row in q:
+            found.setdefault(row.session_id, []).append(row.id)
+        return found
+
+    def delete_chunks(self, chunk_ids: list[str]) -> int:
+        chunk = self.m.MemoryChunk
+        return chunk.delete().where(chunk.id.in_(list(chunk_ids))).execute()
+
+    def cancel_extracts(self, message_ids: list[int]) -> None:
+        """Do not read these messages for facts any more."""
+        job = self.m.PendingExtract
+        job.update(status="done").where(
+            job.anchor_message_id.in_(list(message_ids)) & (job.status == "pending")
+        ).execute()
+
+    def erase_turns(self, message_ids: list[int]) -> list[int]:
+        """Replace the text of these messages, and of the replies to them, with a note."""
+        message = self.m.Message
+        erased: set[int] = set()
+        with self.db.atomic():
+            for start in message.select().where(message.id.in_(list(message_ids))):
+                # A cited assistant message belongs to the turn of the question before it.
+                first = start
+                if start.kind != "ingest" and start.role != "user":
+                    first = (
+                        message.select()
+                        .where(
+                            (message.session == start.session_id)
+                            & (message.seq < start.seq)
+                            & (message.role == "user")
+                            & (message.kind == "chat")
+                        )
+                        .order_by(message.seq.desc())
+                        .first()
+                        or start
+                    )
+                erased.add(first.id)
+                if first.kind == "ingest":
+                    continue
+                later = (
+                    message.select()
+                    .where((message.session == first.session_id) & (message.seq > first.seq))
+                    .order_by(message.seq)
+                )
+                for row in later:
+                    if row.kind == "ingest":
+                        continue
+                    if row.role == "user" and row.kind == "chat":
+                        break
+                    erased.add(row.id)
+            message.update(content=ERASED_TEXT).where(message.id.in_(erased)).execute()
+            attachment = self.m.Attachment
+            attachment.update(caption="").where(attachment.message_id.in_(erased)).execute()
+        return sorted(erased)
+
+    def list_sessions(self) -> list[SessionInfo]:
+        """Every session of this state file, last used first."""
+        found = []
+        for row in self.m.Session.select().order_by(self.m.Session.updated_at.desc()):
+            fact = self.m.DerivedMemory
+            found.append(
+                SessionInfo(
+                    id=row.id,
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    messages=self.m.Message.select().where(self.m.Message.session == row.id).count(),
+                    facts=fact.select()
+                    .where((fact.session == row.id) & fact.replaced_by.is_null())
+                    .count(),
+                    goal=row.goal or "",
+                    shared=row.id.startswith(SHARED_PREFIX),
+                )
+            )
+        return found
+
+    def delete_session(self, session_id: str) -> bool:
+        with self.db.atomic():
+            gone = self.m.Session.delete().where(self.m.Session.id == session_id).execute()
+        return bool(gone)
+
     def list_derived(self, session_id: str) -> list[tuple[str, list[int]]]:
-        out = []
-        for row in self.m.DerivedMemory.select().where(self.m.DerivedMemory.session == session_id):
-            ids = []
-            for part in (row.source_message_ids or "").split(","):
-                part = part.strip()
-                if part.isdigit():
-                    ids.append(int(part))
-            out.append((row.text, ids))
-        return out
+        """Current facts as ``(text, source_message_ids)``."""
+        return [(f.text, f.source_message_ids) for f in self.list_facts(session_id)]
+
+    def add_fact_sources(self, fact_id: int, source_message_ids: list[int]):
+        """Record more messages that state a known fact."""
+        fact = self.m.DerivedMemory
+        with self.db.atomic():
+            row = fact.get_or_none(fact.id == fact_id)
+            if row is None:
+                return
+            ids = list(dict.fromkeys([*_split_ids(row.source_message_ids), *source_message_ids]))
+            fact.update(source_message_ids=_join_ids(ids)).where(fact.id == fact_id).execute()
+
+    def replace_fact(self, fact_id: int, new_fact_id: int):
+        """Mark a fact as corrected by another one."""
+        fact = self.m.DerivedMemory
+        fact.update(replaced_by=int(new_fact_id)).where(fact.id == fact_id).execute()
 
     def _stored_attachment(self, row) -> StoredAttachment:
         return StoredAttachment(
@@ -480,6 +674,18 @@ class SessionRepository:
         self.m.PendingExtract.update(status="failed").where(
             self.m.PendingExtract.id == job_id
         ).execute()
+
+    def note_extract_error(self, job_id: int) -> bool:
+        """Count a failed try. The job stays pending until ``MAX_EXTRACT_ATTEMPTS``;
+        returns True when it is given up."""
+        job = self.m.PendingExtract
+        with self.db.atomic():
+            job.update(attempts=job.attempts + 1).where(job.id == job_id).execute()
+            row = job.get_or_none(job.id == job_id)
+            if row is None or row.attempts < MAX_EXTRACT_ATTEMPTS:
+                return False
+            self.mark_extract_failed(job_id)
+            return True
 
     def clear_session(self, session_id: str, *, default_skill: str = "converse"):
         """Delete all rows for a session, then recreate an empty root frame."""

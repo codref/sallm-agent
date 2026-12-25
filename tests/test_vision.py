@@ -491,7 +491,7 @@ class _Resp:
     usage = None
 
 
-def test_complete_rewrites_ollama_only_for_images(monkeypatch):
+def test_complete_uses_ollama_chat_with_and_without_images(monkeypatch):
     seen = {}
 
     def fake_completion(**kwargs):
@@ -519,7 +519,7 @@ def test_complete_rewrites_ollama_only_for_images(monkeypatch):
         model="ollama/gemma4:e4b-it-qat",
         messages=[{"role": "user", "content": "hello"}],
     )
-    assert seen["model"] == "ollama/gemma4:e4b-it-qat"
+    assert seen["model"] == "ollama_chat/gemma4:e4b-it-qat"
 
 
 def _message_text(messages) -> str:
